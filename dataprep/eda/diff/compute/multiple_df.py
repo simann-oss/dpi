@@ -148,7 +148,9 @@ def _is_numeric_series(srs: pd.Series) -> bool:
     return pd.api.types.is_numeric_dtype(srs)
 
 
-def _histogram_for_series(srs: pd.Series, bins: int, hist_range: Tuple[float, float]) -> Tuple[np.ndarray, np.ndarray]:
+def _histogram_for_series(
+    srs: pd.Series, bins: int, hist_range: Tuple[float, float]
+) -> Tuple[np.ndarray, np.ndarray]:
     values = pd.to_numeric(srs, errors="coerce").dropna()
     values = values[~values.isin({np.inf, -np.inf})]
     return np.histogram(values.to_numpy(dtype=float), bins=bins, range=hist_range)
@@ -193,28 +195,32 @@ def compare_multiple_df(
     plot_data: List[Tuple[str, DTypeDef, Any, List[str]]] = []
 
     for col in uniq_cols:
-        available = [pdf[col] for pdf in pdf_list if col in pdf.columns]
-        orig = [src for src, seq in labeled_cols.items() if col in seq]
+        available_pairs = [(idx, pdf[col]) for idx, pdf in enumerate(pdf_list) if col in pdf.columns]
+        if not available_pairs:
+            continue
+
+        available = [srs for _, srs in available_pairs]
+        present_indices = [idx for idx, _ in available_pairs]
+        orig = [labels[idx] for idx in present_indices]
 
         is_numeric = all(_is_numeric_series(srs) for srs in available)
         if is_numeric and cfg.hist.enable:
             hist_range = _safe_hist_range(available)
             histograms = [
-                _histogram_for_series(pdf[col], cfg.hist.bins, hist_range)
-                for pdf in pdf_list
-                if col in pdf.columns
+                _histogram_for_series(srs, cfg.hist.bins, hist_range)
+                for srs in available
             ]
-            plot_data.append((col, Continuous(), histograms, orig))
+            if cfg.diff.density:
+                plot_data.append((col, Continuous(), (None, histograms), orig))
+            else:
+                plot_data.append((col, Continuous(), histograms, orig))
         elif cfg.bar.enable:
             counts_by_df = []
             baseline_counts = None
             nuniq = 0
 
-            for idx, pdf in enumerate(pdf_list):
-                if col not in pdf.columns:
-                    continue
-
-                counts = pdf[col].dropna().astype(str).value_counts(sort=False)
+            for idx, srs in available_pairs:
+                counts = srs.dropna().astype(str).value_counts(sort=False)
                 counts.name = col
                 if idx == baseline or baseline_counts is None:
                     baseline_counts = counts
@@ -318,6 +324,7 @@ def _nom_calcs(srs: Srs, cfg: Config) -> Dict[str, List[Any]]:
 
     baseline = cfg.diff.baseline
     if counts:
+        baseline = min(baseline, len(counts) - 1)
         selected = (
             counts[baseline].nlargest(cfg.bar.bars).index
             if cfg.bar.sort_descending

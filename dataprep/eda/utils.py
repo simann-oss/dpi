@@ -110,7 +110,7 @@ def preprocess_dataframe(
 
 def sample_n(arr: np.ndarray, n: int) -> np.ndarray:  # pylint: disable=C0103
     """Sample n values uniformly from the range of the `arr`,
-    not from the distribution of `arr`' elems."""
+    not from the distribution of the `arr`' elems."""
 
     if len(arr) <= n:
         return arr
@@ -264,17 +264,21 @@ def _calc_line_dt(
         raise ValueError
     grouper = pd.Grouper(key=x, freq=DTMAP[unit][0])
 
-    if ngroups and largest:
+    if ngroups and largest is not None:
         hist_dict: Dict[str, Tuple[np.ndarray, np.ndarray, List[str]]] = dict()
-        hist_lst: List[Tuple[np.ndarray, np.ndarray, List[str]]] = list()
+        hist_lst: List[Tuple[List[Any], List[Any], List[str]]] = list()
         agg = "freq" if agg is None else agg
 
         grpby_col = df.columns[1] if len(df.columns) == 2 else df.columns[2]
         df, grp_cnt_stats, largest_grps = _calc_groups(df, grpby_col, ngroups, largest)
-        groups = df.groupby([grpby_col])
+        groups = df.groupby(grpby_col)
 
         for grp in largest_grps:
-            srs = groups.get_group(grp)
+            try:
+                srs = groups.get_group(grp)
+            except KeyError:
+                continue
+
             if len(df.columns) == 3:
                 dfr = srs.groupby(grouper)[df.columns[1]].agg(agg).reset_index()
             else:
@@ -283,16 +287,16 @@ def _calc_line_dt(
             dfr[x] = dfr[x] - pd.to_timedelta(6, unit="d") if unit == "week" else dfr[x]
             dfr["lbl"] = dfr[x].dt.to_period("S").dt.strftime(DTMAP[unit][1])
             hist_lst.append((list(dfr[agg]), list(dfr[x]), list(dfr["lbl"])))
-        hist_lst = dask.compute(*hist_lst)
+
         for elem in zip(largest_grps, hist_lst):
             hist_dict[elem[0]] = elem[1]
         return hist_dict, grp_cnt_stats, DTMAP[unit][3]
 
     if agg is None:
-        miss_pct = round(df[x].isna().sum() / len(df) * 100, 1)
+        miss_pct = round(df[x].isna().sum() / len(df) * 100, 1) if len(df) else 0
         dfr = drop_null(df).groupby(grouper).size().reset_index()
         dfr.columns = [x, "freq"]
-        dfr["pct"] = dfr["freq"] / len(df) * 100
+        dfr["pct"] = dfr["freq"] / len(df) * 100 if len(df) else 0
     else:
         dfr = df.groupby(grouper)[df.columns[1]].agg(agg).reset_index()
         dfr.columns = [x, agg]
@@ -326,6 +330,7 @@ def _calc_groups(
 
     srs = df.groupby(x).size()
     srs_lrgst = srs.nlargest(n=ngroups) if largest else srs.nsmallest(n=ngroups)
+
     try:
         largest_grps = list(srs_lrgst.index.compute())
         grp_cnt_stats[f"{x}_ttl"] = len(srs.index.compute())
@@ -437,12 +442,22 @@ def _format_axis(fig: Figure, minv: int, maxv: int, axis: str) -> None:
     """
     Format the axis ticks
     """
+    try:
+        minv = float(minv)
+        maxv = float(maxv)
+    except (TypeError, ValueError):
+        return
+
+    if np.isnan(minv) or np.isnan(maxv):
+        return
 
     divisor = 4.5
     if np.isinf(minv) or np.isinf(maxv):
         gap = 1.0
     else:
         gap = (maxv - minv) / divisor
+    if gap == 0:
+        gap = 1.0
     _, after = f"{gap:.0e}".split("e")
     round_to = -1 * int(after)
     minv = np.round(minv, round_to)
@@ -453,7 +468,7 @@ def _format_axis(fig: Figure, minv: int, maxv: int, axis: str) -> None:
         while max(ticks) + gap < maxv:
             ticks.append(max(ticks) + gap)
     ticks = np.round(ticks, round_to)
-    ticks = [int(tick) if tick.is_integer() else tick for tick in ticks]
+    ticks = [int(tick) if float(tick).is_integer() else tick for tick in ticks]
     formatted_ticks = _format_ticks(ticks)
 
     if axis == "x":

@@ -1,8 +1,8 @@
 # pylint: disable=unused-import
 # type: ignore
 """Computations for plot_diff([df1, df2, ..., dfn]，x)."""
-from collections import UserList
-from typing import Any, Callable, Dict, List, Union, Optional
+from collections import UserList, defaultdict
+from typing import Any, Callable, Dict, List, Union, Optional, Tuple
 
 import math
 import pandas as pd
@@ -10,7 +10,7 @@ import numpy as np
 import dask.dataframe as dd
 
 from ...intermediate import Intermediate
-from ...dtypes import Continuous
+from ...dtypes import Continuous, Nominal
 from ...configs import Config
 
 
@@ -128,6 +128,31 @@ def _histogram(srs: pd.Series, bins: int, hist_range: tuple) -> tuple:
     return np.histogram(numeric.to_numpy(dtype=float), bins=bins, range=hist_range)
 
 
+def _calc_grid_stats(pdf_list: List[pd.DataFrame], cfg: Config) -> Dict[str, List[Any]]:
+    stats: Dict[str, List[Any]] = {"nrows": [len(df) for df in pdf_list]}
+
+    if cfg.stats.enable:
+        stats["ncols"] = [df.shape[1] for df in pdf_list]
+        stats["npresent_cells"] = [int(df.count().sum()) for df in pdf_list]
+        stats["nrows_wo_dups"] = [int(df.drop_duplicates().shape[0]) for df in pdf_list]
+        stats["mem_use"] = [int(df.memory_usage(deep=True).sum()) for df in pdf_list]
+
+        dtype_cnts = []
+        for df in pdf_list:
+            cnts = defaultdict(int)
+            for _, dtype in df.dtypes.items():
+                if pd.api.types.is_numeric_dtype(dtype):
+                    cnts["Numerical"] += 1
+                elif pd.api.types.is_datetime64_any_dtype(dtype):
+                    cnts["DateTime"] += 1
+                else:
+                    cnts["Categorical"] += 1
+            dtype_cnts.append(dict(cnts))
+        stats["dtype_cnts"] = dtype_cnts
+
+    return stats
+
+
 def compare_multiple_col(
     df_list: List[dd.DataFrame],
     x: str,
@@ -140,16 +165,46 @@ def compare_multiple_col(
     for pdf in pdf_list:
         pdf.columns = pdf.columns.astype(str)
 
-    series_list = [pdf[x] for pdf in pdf_list if x in pdf.columns]
-    if not series_list:
-        return Intermediate(data=[], stats={}, visual_type="comparison_grid")
+    present = [(idx, pdf[x]) for idx, pdf in enumerate(pdf_list) if x in pdf.columns]
+    if len(present) < 2:
+        return Intermediate(
+            data=[],
+            stats=_calc_grid_stats(pdf_list, cfg),
+            visual_type="comparison_grid",
+        )
+
+    indices = [idx for idx, _ in present]
+    series_list = [srs for _, srs in present]
+    orig = [cfg.diff.label[idx] for idx in indices] if cfg.diff.label else [f"df{idx+1}" for idx in indices]
 
     if all(pd.api.types.is_numeric_dtype(srs) for srs in series_list):
-        data = [_cont_calcs_from_pandas(series_list, cfg)]
-        stats = calc_stats_cont_from_pandas(series_list, cfg)
-        return Intermediate(col=x, data=data, stats=stats, visual_type="comparison_continuous")
+        hist_range = _hist_range(series_list)
+        histograms = [_histogram(srs, cfg.hist.bins, hist_range) for srs in series_list]
+        stats = _calc_grid_stats([pdf_list[idx] for idx in indices], cfg)
+        return Intermediate(
+            data=[(x, Continuous(), histograms, orig)],
+            stats=stats,
+            visual_type="comparison_grid",
+        )
 
-    return Intermediate(data=[], stats={}, visual_type="comparison_grid")
+    baseline_pos = 0
+    if cfg.diff.baseline in indices:
+        baseline_pos = indices.index(cfg.diff.baseline)
+
+    counts = [srs.dropna().astype(str).value_counts(sort=False) for srs in series_list]
+    selected = (
+        counts[baseline_pos].nlargest(cfg.bar.bars).index
+        if cfg.bar.sort_descending
+        else counts[baseline_pos].nsmallest(cfg.bar.bars).index
+    )
+    counts = [count.reindex(selected, fill_value=0).rename(x) for count in counts]
+    stats = _calc_grid_stats([pdf_list[idx] for idx in indices], cfg)
+
+    return Intermediate(
+        data=[(x, Nominal(), (counts, len(counts[baseline_pos])), orig)],
+        stats=stats,
+        visual_type="comparison_grid",
+    )
 
 
 def _cont_calcs_from_pandas(series_list: List[pd.Series], cfg: Config) -> Dict[str, List[Any]]:
