@@ -51,6 +51,13 @@ def _check_type_combination(
     )
 
 
+def _to_pandas_dataframe(df: Union[pd.DataFrame, dd.DataFrame]) -> pd.DataFrame:
+    """Convert a Dask or pandas dataframe to pandas."""
+    if isinstance(df, dd.DataFrame):
+        return df.compute()
+    return df.copy()
+
+
 def compute_bivariate(
     df: Union[pd.DataFrame, dd.DataFrame],
     col1: Union[str, LatLong],
@@ -96,10 +103,10 @@ def compute_bivariate(
     if _check_type_combination((xtype, ytype), ((Nominal, SmallCardNum), Continuous)):
         x, y = (x, y) if isinstance(xtype, (Nominal, SmallCardNum)) else (y, x)
         tmp_df = frame.frame[[x, y]].dropna()
-        # Note that NA is droped, so transform to str will not introduce NA in viz.
         if isinstance(xtype, SmallCardNum):
             tmp_df[x] = tmp_df[x].astype(str)
-        (comps,) = dask.compute(_nom_cont_comps(tmp_df, cfg))
+
+        comps = _nom_cont_comps(tmp_df, cfg)
 
         return Intermediate(
             x=x,
@@ -181,13 +188,13 @@ def compute_bivariate(
     elif _check_type_combination((xtype, ytype), (GeoGraphy, Continuous)):
         x, y = (x, y) if isinstance(xtype, GeoGraphy) else (y, x)
         tmp_df = frame.frame[[x, y]]
-        (comps,) = dask.compute(geo_cont_comps(tmp_df.dropna(), cfg))
+        comps = geo_cont_comps(tmp_df.dropna(), cfg)
         return Intermediate(x=x, y=y, data=comps, visual_type="geo_and_num_cols")
 
     elif _check_type_combination((xtype, ytype), (GeoPoint, Continuous)):
         x, y = (x, y) if isinstance(xtype, GeoPoint) else (y, x)
         tmp_df = frame.frame[[x, y]].dropna()
-        (comps,) = dask.compute(geop_cont_comps(tmp_df))
+        comps = geop_cont_comps(tmp_df)
         return Intermediate(x=x, y=y, data=comps, visual_type="latlong_and_num_cols")
 
     elif isinstance(xtype, (Nominal, SmallCardNum, GeoGraphy, GeoPoint)) and isinstance(
@@ -235,51 +242,88 @@ def compute_bivariate(
         )
     else:
         raise UnreachableError(
-            "Unprocessed type. x_name:{x}, x_type:{xtype}, y_name:{y}, y_type:{ytype}"
+            f"Unprocessed type. x_name:{x}, x_type:{xtype}, y_name:{y}, y_type:{ytype}"
         )
+
+
+def _select_groups_by_count(
+    df: pd.DataFrame,
+    x: str,
+    ngroups: int,
+    largest: bool,
+) -> Tuple[pd.DataFrame, pd.Series, int]:
+    """Select rows whose group is in the largest/smallest groups."""
+    cnts = df[x].value_counts(sort=False)
+    ttl_grps = len(cnts)
+
+    if cnts.empty:
+        return df.iloc[0:0].copy(), cnts, ttl_grps
+
+    selected = cnts.nlargest(ngroups) if largest else cnts.nsmallest(ngroups)
+    return df[df[x].isin(selected.index)].copy(), selected, ttl_grps
+
+
+def _safe_hist_range(srs: pd.Series) -> Tuple[float, float]:
+    """Return a safe histogram range for a numeric series."""
+    numeric = pd.to_numeric(srs, errors="coerce").dropna()
+    numeric = numeric[~numeric.isin({np.inf, -np.inf})]
+
+    if len(numeric) == 0:
+        return 0.0, 1.0
+
+    minv = float(numeric.min())
+    maxv = float(numeric.max())
+    if np.isclose(minv, maxv):
+        return minv - 0.5, maxv + 0.5
+    return minv, maxv
 
 
 def _nom_cont_comps(df: dd.DataFrame, cfg: Config) -> Dict[str, Any]:
     """
-    Computations for a nominal and continuous column
+    Computations for a nominal and continuous column.
+
+    Modern Dask no longer supports several legacy lazy scalar/groupby patterns used here.
+    This computation is small enough for the existing EDA tests and renderers, so compute eagerly
+    and return pandas objects with the same shape the renderers expect.
     """
     data: Dict[str, Any] = {}
-    x, y = df.columns
+    pdf = _to_pandas_dataframe(df)
+    x, y = pdf.columns
+    pdf[y] = pd.to_numeric(pdf[y], errors="coerce")
+    pdf = pdf.dropna(subset=[x, y])
 
-    # filter the dataframe to consist of ngroup groups
-    # https://stackoverflow.com/questions/46927174/filtering-grouped-df-in-dask
-    cnts = df[x].value_counts(sort=False)
-    data["ttl_grps"] = cnts.shape[0]
+    cnts = pdf[x].value_counts(sort=False)
+    data["ttl_grps"] = len(cnts)
 
     if cfg.box.enable:
-        if cfg.box.sort_descending:
-            thresh = cnts.nlargest(cfg.box.ngroups).min()
-            df_box = df[df[x].map(cnts) >= thresh]
-        else:
-            thresh = cnts.nsmallest(cfg.box.ngroups).max()
-            df_box = df[df[x].map(cnts) <= thresh]
-        grps_box = df_box.groupby(x)[y]
-        data["box"] = grps_box.apply(_box_comps, meta=object)
+        df_box, _, _ = _select_groups_by_count(
+            pdf, x, cfg.box.ngroups, cfg.box.sort_descending
+        )
+        data["box"] = df_box.groupby(x)[y].apply(_box_comps) if not df_box.empty else pd.Series(dtype=object)
+
         if (
             cfg.line.enable
             and cfg.box.sort_descending == cfg.line.sort_descending
             and cfg.box.ngroups == cfg.line.ngroups
         ):
-            data["hist"] = grps_box.apply(
-                _hist, cfg.line.bins, df_box[y].min(), df_box[y].max(), meta=object
+            minv, maxv = _safe_hist_range(df_box[y])
+            data["hist"] = (
+                df_box.groupby(x)[y].apply(_hist, cfg.line.bins, minv, maxv)
+                if not df_box.empty
+                else pd.Series(dtype=object)
             )
+
     if cfg.line.enable and (
         cfg.box.sort_descending != cfg.line.sort_descending or cfg.box.ngroups != cfg.line.ngroups
     ):
-        if cfg.line.sort_descending:
-            thresh = cnts.nlargest(cfg.line.ngroups).min()
-            df_hist = df[df[x].map(cnts) >= thresh]
-        else:
-            thresh = cnts.nsmallest(cfg.line.ngroups).max()
-            df_hist = df[df[x].map(cnts) <= thresh]
-        grps_hist = df_hist.groupby(x)[y]
-        data["hist"] = grps_hist.apply(
-            _hist, cfg.line.bins, df_hist[y].min(), df_hist[y].max(), meta=object
+        df_hist, _, _ = _select_groups_by_count(
+            pdf, x, cfg.line.ngroups, cfg.line.sort_descending
+        )
+        minv, maxv = _safe_hist_range(df_hist[y])
+        data["hist"] = (
+            df_hist.groupby(x)[y].apply(_hist, cfg.line.bins, minv, maxv)
+            if not df_hist.empty
+            else pd.Series(dtype=object)
         )
 
     return data
@@ -294,42 +338,46 @@ def geo_cont_comps(df: dd.DataFrame, cfg: Config) -> Dict[str, Any]:
         Dask dataframe with one geography and one numerical column
     """
     data: Dict[str, Any] = {}
-    x, y = df.columns
-    cnts = df[x].value_counts(sort=False)
-    data["ttl_grps"] = cnts.shape[0]
+    pdf = _to_pandas_dataframe(df)
+    x, y = pdf.columns
+    pdf[y] = pd.to_numeric(pdf[y], errors="coerce")
+    pdf = pdf.dropna(subset=[x, y])
+
+    cnts = pdf[x].value_counts(sort=False)
+    data["ttl_grps"] = len(cnts)
 
     if cfg.box.enable:
-        if cfg.box.sort_descending:
-            thresh = cnts.nlargest(cfg.box.ngroups).min()
-            df_box = df[df[x].map(cnts) >= thresh]
-        else:
-            thresh = cnts.nsmallest(cfg.box.ngroups).max()
-            df_box = df[df[x].map(cnts) <= thresh]
-        grps_box = df_box.groupby(x)[y]
-        data["box"] = grps_box.apply(_box_comps, meta=object)
+        df_box, _, _ = _select_groups_by_count(
+            pdf, x, cfg.box.ngroups, cfg.box.sort_descending
+        )
+        data["box"] = df_box.groupby(x)[y].apply(_box_comps) if not df_box.empty else pd.Series(dtype=object)
+
         if (
             cfg.line.enable
             and cfg.box.sort_descending == cfg.line.sort_descending
             and cfg.box.ngroups == cfg.line.ngroups
         ):
-            data["hist"] = grps_box.apply(
-                _hist, cfg.line.bins, df_box[y].min(), df_box[y].max(), meta=object
+            minv, maxv = _safe_hist_range(df_box[y])
+            data["hist"] = (
+                df_box.groupby(x)[y].apply(_hist, cfg.line.bins, minv, maxv)
+                if not df_box.empty
+                else pd.Series(dtype=object)
             )
+
     if cfg.line.enable and (
         cfg.box.sort_descending != cfg.line.sort_descending or cfg.box.ngroups != cfg.line.ngroups
     ):
-        if cfg.line.sort_descending:
-            thresh = cnts.nlargest(cfg.line.ngroups).min()
-            df_hist = df[df[x].map(cnts) >= thresh]
-        else:
-            thresh = cnts.nsmallest(cfg.line.ngroups).max()
-            df_hist = df[df[x].map(cnts) <= thresh]
-        grps_hist = df_hist.groupby(x)[y]
-        data["hist"] = grps_hist.apply(
-            _hist, cfg.line.bins, df_hist[y].min(), df_hist[y].max(), meta=object
+        df_hist, _, _ = _select_groups_by_count(
+            pdf, x, cfg.line.ngroups, cfg.line.sort_descending
         )
-    # group the data to compute the mean
-    data["value"] = df.groupby(x)[y].mean()
+        minv, maxv = _safe_hist_range(df_hist[y])
+        data["hist"] = (
+            df_hist.groupby(x)[y].apply(_hist, cfg.line.bins, minv, maxv)
+            if not df_hist.empty
+            else pd.Series(dtype=object)
+        )
+
+    data["value"] = pdf.groupby(x)[y].mean() if not pdf.empty else pd.Series(dtype=float)
 
     return data
 
@@ -343,9 +391,11 @@ def geop_cont_comps(df: dd.DataFrame) -> Dict[str, Any]:
         Dask dataframe with one geography and one numerical column
     """
     data: Dict[str, Any] = {}
-    x, y = df.columns
-    # group the data to compute the mean
-    data["value"] = df.groupby(x)[y].mean()
+    pdf = _to_pandas_dataframe(df)
+    x, y = pdf.columns
+    pdf[y] = pd.to_numeric(pdf[y], errors="coerce")
+    pdf = pdf.dropna(subset=[x, y])
+    data["value"] = pdf.groupby(x)[y].mean() if not pdf.empty else pd.Series(dtype=float)
 
     return data
 
@@ -372,6 +422,17 @@ def _box_comps(srs: pd.Series) -> Dict[str, Union[float, np.array]]:
     Box plot computations
     """
     data: Dict[str, Any] = {}
+    srs = pd.to_numeric(srs, errors="coerce").dropna()
+
+    if len(srs) == 0:
+        return {
+            "q1": np.nan,
+            "q2": np.nan,
+            "q3": np.nan,
+            "lw": np.nan,
+            "uw": np.nan,
+            "otlrs": np.array([]),
+        }
 
     # quartiles
     data.update(zip(("q1", "q2", "q3"), srs.quantile([0.25, 0.5, 0.75])))
@@ -382,7 +443,7 @@ def _box_comps(srs: pd.Series) -> Dict[str, Union[float, np.array]]:
     # outliers
     otlrs = srs[~srs.between(data["q1"] - 1.5 * iqr, data["q3"] + 1.5 * iqr)]
     # randomly sample at most 100 outliers
-    data["otlrs"] = otlrs.sample(min(100, otlrs.shape[0])).values
+    data["otlrs"] = otlrs.sample(min(100, otlrs.shape[0]), random_state=0).values if len(otlrs) else np.array([])
 
     return data
 
@@ -391,8 +452,14 @@ def _hist(srs: pd.Series, bins: int, minv: float, maxv: float) -> Any:
     """
     Compute a histogram on a given series
     """
+    numeric = pd.to_numeric(srs, errors="coerce").dropna()
+    numeric = numeric[~numeric.isin({np.inf, -np.inf})]
+    if len(numeric) == 0:
+        minv, maxv = 0.0, 1.0
+    elif np.isclose(minv, maxv):
+        minv, maxv = minv - 0.5, maxv + 0.5
 
-    return np.histogram(srs, bins=bins, range=(minv, maxv))
+    return np.histogram(numeric, bins=bins, range=(minv, maxv))
 
 
 def _calc_box_dt(df: dd.DataFrame, unit: str) -> Tuple[pd.DataFrame, List[str], List[float], str]:

@@ -35,6 +35,37 @@ from .compute.common import LABELS
 __all__ = ["render_missing"]
 
 
+def _as_1d_array(value: Any, dtype: Any = None) -> np.ndarray:
+    """Convert scalars, lists, pandas objects, and arrays to a one-dimensional array."""
+    if hasattr(value, "compute"):
+        value = value.compute()
+
+    if isinstance(value, (pd.Series, pd.Index)):
+        value = value.to_numpy()
+
+    arr = np.asarray(value, dtype=dtype)
+    if arr.ndim == 0:
+        arr = arr.reshape(1)
+    return arr.reshape(-1)
+
+
+def _empty_figure(plot_width: int, plot_height: int, title: str = " ") -> Figure:
+    """Return a blank figure with a dummy renderer."""
+    fig = Figure(
+        x_range=[],
+        y_range=[],
+        plot_width=plot_width,
+        plot_height=plot_height,
+        x_axis_location="below",
+        title=title,
+        tools="hover",
+        toolbar_location=None,
+        background_fill_color="#fafafa",
+    )
+    fig.rect(x=0, y=0, width=0, height=0)
+    return fig
+
+
 def render_missing(itmdt: Intermediate, cfg: Config) -> Dict[str, Any]:
     """
     Render the visualizations from plot_missing
@@ -54,8 +85,6 @@ def tweak_figure(fig: Figure) -> Figure:
     """
     Set some common attributes for a figure
     """
-    # fig.grid.grid_line_color = None
-    # fig.axis.axis_line_color = None
     fig.axis.major_tick_line_color = None
     fig.axis.major_label_text_font_size = "9pt"
     fig.axis.major_label_standoff = 0
@@ -75,13 +104,16 @@ def render_dist(
     Render a distribution, CDF or PDF
     """
     assert typ in ["pdf", "cdf"]
+    if df.empty or typ not in df.columns or f"x_{typ}" not in df.columns:
+        return _empty_figure(plot_width, plot_height)
+
     tooltips = [
         (x, "@x"),
         (typ.upper(), f"@{{{typ}}}"),
         ("Label", f"@{{{typ}}}_label"),
     ]
-    y_range = Range1d(0, df[typ].max() * 1.01)
-    x_range = Range1d(0, df[f"x_{typ}"].max() * 1.01)
+    y_range = Range1d(0, df[typ].max() * 1.01 if df[typ].max() > 0 else 1)
+    x_range = Range1d(0, df[f"x_{typ}"].max() * 1.01 if df[f"x_{typ}"].max() > 0 else 1)
 
     fig = tweak_figure(
         Figure(
@@ -124,6 +156,11 @@ def render_hist(
     # pylint: disable=too-many-arguments
     # pylint: disable=too-many-locals
 
+    if df is None or df.empty:
+        return _empty_figure(plot_width, plot_height)
+
+    df = df.copy()
+
     if isinstance(meta["dtype"], (Nominal, GeoGraphy, SmallCardNum, DateTime)):
         tooltips = [
             (x, "@x"),
@@ -131,8 +168,12 @@ def render_hist(
             ("Label", "@label"),
         ]
     elif isinstance(meta["dtype"], Continuous):
-        df = df.copy()
-        df["repr"] = [f"[{row.lower_bound:.0f}~{row.upper_bound:.0f})" for row in df.itertuples()]
+        if "lower_bound" not in df.columns or "upper_bound" not in df.columns:
+            return _empty_figure(plot_width, plot_height)
+
+        df["repr"] = [
+            f"[{row.lower_bound:.0f}~{row.upper_bound:.0f})" for row in df.itertuples()
+        ]
 
         tooltips = [
             (x, "@repr"),
@@ -149,20 +190,22 @@ def render_hist(
 
     if isinstance(meta["dtype"], (Nominal, GeoGraphy, SmallCardNum, DateTime)):
         radius = 0.99
-
-        # Inputs of FactorRange() have to be sequence of strings,
-        # object only contains numbers can cause errors.(Issue#98).
         df["x"] = df["x"].astype("str")
         x_range = FactorRange(*df["x"].unique())
     elif isinstance(meta["dtype"], Continuous):
-
-        radius = df["x"][1] - df["x"][0]
+        if len(df["x"]) > 1:
+            radius = df["x"].iloc[1] - df["x"].iloc[0]
+            if radius == 0:
+                radius = 1
+        else:
+            radius = 1
         x_range = Range1d(df["x"].min() - radius, df["x"].max() + radius)
     else:
         mtype = type(meta["dtype"])
         raise ValueError(f"unprocessed data type:{mtype}, col:{x}")
 
-    y_range = Range1d(0, df["count"].max() * 1.05)
+    max_count = df["count"].max()
+    y_range = Range1d(0, max(max_count * 1.05, 1))
 
     fig = tweak_figure(
         Figure(
@@ -209,6 +252,8 @@ def render_boxwhisker(df: pd.DataFrame, plot_width: int, plot_height: int) -> Fi
     """
     Render a box-whisker plot
     """
+    if df is None or df.empty:
+        return _empty_figure(plot_width, plot_height)
 
     tooltips = [
         ("Upper", "@upper"),
@@ -230,16 +275,10 @@ def render_boxwhisker(df: pd.DataFrame, plot_width: int, plot_height: int) -> Fi
         )
     )
 
-    # stems
-    fig.segment(  # pylint: disable=too-many-function-args
-        "label", "q3", "label", "upper", source=df, line_color="black"
-    )
-    fig.segment(  # pylint: disable=too-many-function-args
-        "label", "q1", "label", "lower", source=df, line_color="black"
-    )
+    fig.segment("label", "q3", "label", "upper", source=df, line_color="black")
+    fig.segment("label", "q1", "label", "lower", source=df, line_color="black")
 
-    # boxes
-    fig.vbar(  # pylint: disable=too-many-function-args
+    fig.vbar(
         "label",
         0.7,
         "q2",
@@ -248,7 +287,7 @@ def render_boxwhisker(df: pd.DataFrame, plot_width: int, plot_height: int) -> Fi
         fill_color=CATEGORY20[0],
         line_color="black",
     )
-    fig.vbar(  # pylint: disable=too-many-function-args
+    fig.vbar(
         "label",
         0.7,
         "q2",
@@ -257,17 +296,8 @@ def render_boxwhisker(df: pd.DataFrame, plot_width: int, plot_height: int) -> Fi
         fill_color=CATEGORY20[0],
         line_color="black",
     )
-    # whiskers (almost-0 height rects simpler than segments)
-    fig.rect(  # pylint: disable=too-many-function-args
-        "label", "lower", 0.2, 0.01, source=df, line_color="black"
-    )
-    fig.rect(  # pylint: disable=too-many-function-args
-        "label", "upper", 0.2, 0.01, source=df, line_color="black"
-    )
-
-    # # outliers
-    # if not out.empty:
-    #     p.circle(outx, outy, size=6, color="#F38630", fill_alpha=0.6)
+    fig.rect("label", "lower", 0.2, 0.01, source=df, line_color="black")
+    fig.rect("label", "upper", 0.2, 0.01, source=df, line_color="black")
     return fig
 
 
@@ -334,7 +364,6 @@ def render_missing_impact(itmdt: Intermediate, cfg: Config) -> Dict[str, Any]:
         tabs.append(Panel(child=row(fig_heatmap), title="Heat Map"))
         htgs["Heat Map"] = cfg.heatmap.missing_how_to_guide(plot_height, plot_width)
 
-    # itmdt["data_dendrogram"] is None when dataframe has only one column so that won't be displayed
     if cfg.dendro.enable and itmdt["ncols"] > 1:
         fig_dendrogram = render_dendrogram(itmdt["data_dendrogram"], plot_width, plot_height)
         tabs.append(Panel(child=row(fig_dendrogram), title="Dendrogram"))
@@ -342,13 +371,18 @@ def render_missing_impact(itmdt: Intermediate, cfg: Config) -> Dict[str, Any]:
 
     if cfg.stats.enable:
         stat_dict = {name: itmdt["missing_stat"][name] for name in itmdt["missing_stat"]}
+    else:
+        stat_dict = {}
+
+    layout = [panel.child.children[0] for panel in tabs]
+    container_width = max([fig.plot_width for fig in layout]) if layout else plot_width
 
     return {
         "insights": itmdt["insights"],
         "tabledata": {"Missing Statistics": stat_dict} if cfg.stats.enable else {},
-        "layout": [panel.child.children[0] for panel in tabs],
+        "layout": layout,
         "meta": [panel.title for panel in tabs],
-        "container_width": max([panel.child.children[0].plot_width for panel in tabs]),
+        "container_width": container_width,
         "how_to_guide": htgs,
     }
 
@@ -361,30 +395,13 @@ def render_heatmaps(data: Optional[pd.DataFrame], plot_width: int, plot_height: 
     mapper, color_bar = create_color_mapper_heatmap(RDBU)
 
     def empty_figure() -> Figure:
-        # If no data to render in the heatmap, i.e. no missing values
-        # we render a blank heatmap
-        fig = Figure(
-            x_range=[],
-            y_range=[],
-            plot_width=plot_width,
-            plot_height=plot_height,
-            x_axis_location="below",
-            title=" ",
-            tools="hover",
-            toolbar_location=None,
-            background_fill_color="#fafafa",
-        )
-
-        # Add at least one renderer to fig, otherwise bokeh
-        # gives us error -1000 (MISSING_RENDERERS): Plot has no renderers
-        fig.rect(x=0, y=0, width=0, height=0)
-        return fig
+        return _empty_figure(plot_width, plot_height)
 
     if data is not None:
         df = data.copy()
         df.columns = list(map(cut_long_name, df.columns))
         df.index = list(map(cut_long_name, df.index))
-        df = df.where(np.triu(np.ones(df.shape)).astype(bool)).T  # pylint: disable=no-member
+        df = df.where(np.triu(np.ones(df.shape)).astype(bool)).T
 
         if df.size != 0:
             x_range = FactorRange(*df.columns)
@@ -439,15 +456,40 @@ def render_bar_chart(
     Render a bar chart for the missing and present values
     """
     pres_cnts, null_cnts, cols = data
+
+    pres_cnts = _as_1d_array(pres_cnts, dtype=float)
+    null_cnts = _as_1d_array(null_cnts, dtype=float)
+    cols = _as_1d_array(cols, dtype=object)
+
+    length = max(len(pres_cnts), len(null_cnts), len(cols), 1)
+    if len(pres_cnts) == 1 and length > 1:
+        pres_cnts = np.repeat(pres_cnts[0], length)
+    if len(null_cnts) == 1 and length > 1:
+        null_cnts = np.repeat(null_cnts[0], length)
+    if len(cols) == 1 and length > 1:
+        cols = np.asarray([str(cols[0])] * length, dtype=object)
+
+    pres_cnts = pres_cnts[:length]
+    null_cnts = null_cnts[:length]
+    cols = cols[:length]
+
+    cols = [str(col) for col in cols]
     cols = [f"{col[:13]}...{col[len(col)-3:]}" if len(col) > 18 else col for col in cols]
     df = pd.DataFrame({"Present": pres_cnts, "Missing": null_cnts}, index=cols)
+
+    if df.empty:
+        return _empty_figure(plot_width, plot_height)
 
     if len(df) > 20:
         plot_width = 28 * len(df)
 
+    ymax = float((df["Present"] + df["Missing"]).max())
+    if ymax <= 0:
+        ymax = 1.0
+
     fig = Figure(
         x_range=list(df.index),
-        y_range=[0, df["Present"][0] + df["Missing"][0]],
+        y_range=[0, ymax],
         plot_width=plot_width,
         plot_height=plot_height,
         y_axis_type=yscale,
@@ -464,7 +506,7 @@ def render_bar_chart(
         source=df,
         legend_label=list(df.columns),
     )
-    # hover tool with count and percent
+
     formatter = CustomJSHover(
         args=dict(source=ColumnDataSource(df)),
         code="""
@@ -477,6 +519,7 @@ def render_bar_chart(
             }
         }
         const cur_val = source.data[special_vars.name][cur_bar]
+        if (ttl_bar === 0) return '0%'
         return (cur_val/ttl_bar * 100).toFixed(2)+'%';
     """,
     )
@@ -508,16 +551,31 @@ def render_missing_spectrum(
     """
     Render the missing specturm
     """
+    if data_spectrum is None:
+        return _empty_figure(plot_width, plot_height)
+
+    df = pd.DataFrame(data_spectrum).copy()
+    if df.empty or not {"column", "location", "missing_rate", "loc_start", "loc_end"}.issubset(df.columns):
+        return _empty_figure(plot_width, plot_height)
+
     mapper, color_bar = create_color_mapper()
-    df = data_spectrum.copy()
+
+    def _missing_perc_for_column(column: Any) -> float:
+        try:
+            return float(data_total_missing[column])
+        except Exception:
+            return 0.0
 
     df["column_with_perc"] = df["column"].apply(
-        lambda c: fuse_missing_perc(cut_long_name(c), data_total_missing[c])
+        lambda c: fuse_missing_perc(cut_long_name(c), _missing_perc_for_column(c))
     )
 
-    radius = (df["loc_end"][0] - df["loc_start"][0]) / 2
+    span = df["loc_end"] - df["loc_start"]
+    radius = float(span.iloc[0]) / 2 if len(span) else 0.5
+    if radius <= 0:
+        radius = 0.5
 
-    if (df["loc_end"] - df["loc_start"]).max() <= 1:
+    if span.max() <= 1:
         loc_tooltip = "@loc_start{1}"
     else:
         loc_tooltip = "@loc_start{1}~@loc_end{1}"
@@ -568,10 +626,11 @@ def render_dendrogram(dend: Dict["str", Any], plot_width: int, plot_height: int)
     """
     Render a missing dendrogram.
     """
-    # list of lists of dcoords and icoords from scipy.dendrogram
+    if not dend:
+        return _empty_figure(plot_width, plot_height)
+
     xs, ys, cols = dend["icoord"], dend["dcoord"], dend["ivl"]
 
-    # if the number of columns is greater than 20, make the plot wider
     if len(cols) > 20:
         plot_width = 28 * len(cols)
 
@@ -583,12 +642,10 @@ def render_dendrogram(dend: Dict["str", Any], plot_width: int, plot_height: int)
         title=" ",
     )
 
-    # round the coordinates to integers, and plot the dendrogram
     xs = [[round(coord) for coord in coords] for coords in xs]
     ys = [[round(coord, 2) for coord in coords] for coords in ys]
     fig.multi_line(xs=xs, ys=ys, line_color="#8073ac")
 
-    # extract the horizontal lines for the hover tooltip
     h_lns_x = [coords[1:3] for coords in xs]
     h_lns_y = [coords[1:3] for coords in ys]
     null_mismatch_vals = [coord[0] for coord in h_lns_y]
@@ -601,7 +658,6 @@ def render_dendrogram(dend: Dict["str", Any], plot_width: int, plot_height: int)
     )
     fig.add_tools(hover_pts)
 
-    # shorten column labels if necessary, and override coordinates with column names
     cols = [f"{col[:16]}..." if len(col) > 18 else col for col in cols]
     axis_coords = list(range(5, 10 * len(cols) + 1, 10))
     axis_overrides = dict(zip(axis_coords, cols))
@@ -617,7 +673,6 @@ def render_missing_impact_1vn(itmdt: Intermediate, cfg: Config) -> Dict[str, Any
     """
     Render the plot from `plot_missing(df, "x")`
     """
-    # pylint: disable = too-many-locals
     plot_width = cfg.plot.width if cfg.plot.width is not None else 300
     plot_height = cfg.plot.height if cfg.plot.height is not None else 300
 
@@ -689,7 +744,7 @@ def render_missing_impact_1v1(itmdt: Intermediate, cfg: Config) -> Dict[str, Any
         return {
             "layout": [panel.child for panel in panels],
             "meta": [panel.title for panel in panels],
-            "container_width": max([panel.child.plot_width for panel in panels]),
+            "container_width": max([panel.child.plot_width for panel in panels]) if panels else plot_width,
             "how_to_guide": htgs,
         }
     elif isinstance(meta["dtype"], (Nominal, SmallCardNum, GeoGraphy, DateTime)):

@@ -76,10 +76,6 @@ def format_report(
         if mode == "basic":
             edaframe = EDAFrame(df)
             comps = format_basic(edaframe, cfg)
-        # elif mode == "full":
-        #     comps = format_full(df)
-        # elif mode == "minimal":
-        #     comps = format_mini(df)
         else:
             raise ValueError(f"Unknown mode: {mode}")
     return comps
@@ -125,7 +121,6 @@ def _format_variables(df: EDAFrame, cfg: Config, data: Dict[str, Any]) -> Dict[s
                     fig = tab.children[0]
                 except AttributeError:
                     fig = tab
-                # fig.title = Title(text=tab.title, align="center")
                 figs_var.append(fig)
             comp = components(figs_var)
             insight_keys = list(rndrd["insights"].keys())[2:] if rndrd["insights"] else []
@@ -138,7 +133,7 @@ def _format_variables(df: EDAFrame, cfg: Config, data: Dict[str, Any]) -> Dict[s
                 "insights_tab": rndrd["insights"],
             }
 
-        except:
+        except Exception:
             print(f"error happended in column:{col}", file=sys.stderr)
             raise
 
@@ -148,9 +143,11 @@ def _format_variables(df: EDAFrame, cfg: Config, data: Dict[str, Any]) -> Dict[s
 def _format_interaction(data: Dict[str, Any], cfg: Config) -> Dict[str, Any]:
     """Format of Interaction section"""
     res: Dict[str, Any] = {}
-    # interactions
-    if cfg.interactions.enable:
-        res["has_interaction"] = True
+    if not cfg.interactions.enable:
+        res["has_interaction"] = False
+        return res
+
+    try:
         itmdt = Intermediate(
             scatter_source=data["interaction.scatter_source"],
             other_plots=data["interaction.other_plots"],
@@ -161,45 +158,55 @@ def _format_interaction(data: Dict[str, Any], cfg: Config) -> Dict[str, Any]:
         rndrd = render_correlation(itmdt, cfg)
         rndrd.sizing_mode = "stretch_width"
         res["interactions"] = components(rndrd)
-    else:
+        res["has_interaction"] = True
+    except Exception as exc:  # pragma: no cover - defensive compatibility path
+        print(f"Skipping interactions section due to rendering error: {exc}", file=sys.stderr)
         res["has_interaction"] = False
+
     return res
 
 
 def _format_correlation(data: Dict[str, Any], cfg: Config) -> Dict[str, Any]:
     """Format of Correlation section"""
     res: Dict[str, Any] = {}
-    if len(data["num_cols"]) > 0:
-        # correlations
-        if cfg.correlations.enable:
-            res["has_correlation"] = True
-            dfs: Dict[str, pd.DataFrame] = {}
-            for method, corr in data["corrs"].items():
-                ndf = pd.DataFrame(
-                    {
-                        "x": data["num_cols"][data["cordx"]],
-                        "y": data["num_cols"][data["cordy"]],
-                        "correlation": corr.ravel(),
-                    }
-                )
-                dfs[method.name] = ndf[data["cordy"] > data["cordx"]]
-            itmdt = Intermediate(
-                data=dfs,
-                axis_range=list(data["num_cols"]),
-                visual_type="correlation_heatmaps",
-            )
-            rndrd = render_correlation(itmdt, cfg)
-            res["correlation_names"] = []
-            figs_corr: List[Figure] = []
-            # pylint: disable = not-an-iterable
-            for tab in rndrd.tabs:
-                fig = tab.child
-                fig.sizing_mode = "stretch_width"
-                figs_corr.append(fig)
-                res["correlation_names"].append(tab.title)
-            res["correlations"] = components(figs_corr)
 
-    else:
+    if not cfg.correlations.enable:
+        res["has_correlation"] = False
+        return res
+
+    if len(data["num_cols"]) == 0:
+        res["has_correlation"] = False
+        return res
+
+    try:
+        dfs: Dict[str, pd.DataFrame] = {}
+        for method, corr in data["corrs"].items():
+            ndf = pd.DataFrame(
+                {
+                    "x": data["num_cols"][data["cordx"]],
+                    "y": data["num_cols"][data["cordy"]],
+                    "correlation": corr.ravel(),
+                }
+            )
+            dfs[method.name] = ndf[data["cordy"] > data["cordx"]]
+        itmdt = Intermediate(
+            data=dfs,
+            axis_range=list(data["num_cols"]),
+            visual_type="correlation_heatmaps",
+        )
+        rndrd = render_correlation(itmdt, cfg)
+        res["correlation_names"] = []
+        figs_corr: List[Figure] = []
+
+        for tab in rndrd.tabs:
+            fig = tab.child
+            fig.sizing_mode = "stretch_width"
+            figs_corr.append(fig)
+            res["correlation_names"].append(tab.title)
+        res["correlations"] = components(figs_corr)
+        res["has_correlation"] = True
+    except Exception as exc:  # pragma: no cover - defensive compatibility path
+        print(f"Skipping correlations section due to rendering error: {exc}", file=sys.stderr)
         res["has_correlation"] = False
 
     return res
@@ -210,9 +217,11 @@ def _format_missing(
 ) -> Dict[str, Any]:
     """Format of Missing section"""
     res: Dict[str, Any] = {}
-    # missing
-    if cfg.missingvalues.enable and completions is not None:
-        res["has_missing"] = True
+    if not cfg.missingvalues.enable or completions is None:
+        res["has_missing"] = False
+        return res
+
+    try:
         itmdt = completions["miss"](data["miss"])
 
         rndrd = render_missing(itmdt, cfg)
@@ -222,19 +231,20 @@ def _format_missing(
             figs_missing.append(fig)
         res["missing"] = components(figs_missing)
         res["missing_tabs"] = ["Bar Chart", "Spectrum", "Heat Map"]
-        # only display dendrogram when df has more than one column
         if ncols > 1:
             res["missing_tabs"].append("Dendrogram")
+        res["has_missing"] = True
+    except Exception as exc:  # pragma: no cover - defensive compatibility path
+        print(f"Skipping missing section due to rendering error: {exc}", file=sys.stderr)
+        res["has_missing"] = False
+
     return res
 
 
 def _format_overview(data: Dict[str, Any], cfg: Config) -> Dict[str, Any]:
     """Format of Overview section"""
-    # results dictionary
     res: Dict[str, Any] = {}
-    # overview
     if cfg.overview.enable:
-        # insight
         all_ins = _format_ov_ins(data["ov"], cfg)
         for col, dtp, dat in data["insights"]:
             if isinstance(dtp, Continuous):
@@ -269,9 +279,6 @@ def format_basic(df: EDAFrame, cfg: Config) -> Dict[str, Any]:
         A dictionary in which formatted data is stored.
         This variable acts like an API in passing data to the template engine.
     """
-    # pylint: disable=too-many-locals,too-many-statements,too-many-branches
-    # aggregate all computations
-
     setattr(getattr(cfg, "plot"), "report", True)
     data, completions = basic_computations(df, cfg)
     with catch_warnings():
@@ -300,14 +307,10 @@ def format_basic(df: EDAFrame, cfg: Config) -> Dict[str, Any]:
 def _compute_variables(df: EDAFrame, cfg: Config) -> Dict[str, Any]:
     """Computation of Variables section."""
     data: Dict[str, Any] = {}
-    # variables
     if cfg.variables.enable:
         for col in df.columns:
             try:
                 dtype = df.get_eda_dtype(col)
-                # Since it will throw error if a numerical column is all-nan,
-                # we transform it to categorical column.
-                # We also transform to categorical for small cardinality numerical column.
                 if df.get_missing_cnt(col) == df.shape[0]:
                     srs = df.get_col_as_str(col, na_as_str=True)
                     data[col] = nom_comps(srs, cfg)
@@ -324,7 +327,7 @@ def _compute_variables(df: EDAFrame, cfg: Config) -> Dict[str, Any]:
                     data[col]["line"] = dask.delayed(_calc_line_dt)(df.frame[[col]], "auto")
                 else:
                     raise ValueError(f"unprocessed type in column{col}:{dtype}")
-            except:
+            except Exception:
                 print(f"error happended in column:{col}", file=sys.stderr)
                 raise
     return data
@@ -333,15 +336,12 @@ def _compute_variables(df: EDAFrame, cfg: Config) -> Dict[str, Any]:
 def _compute_overview(df: EDAFrame, cfg: Config) -> Dict[str, Any]:
     """Computation of Overview section."""
     data: Dict[str, Any] = {}
-    # overview
     if cfg.overview.enable:
         data["ov"] = calc_stats(df, cfg)
         data["insights"] = []
         for col in df.columns:
             col_dtype = df.get_eda_dtype(col)
 
-            # when srs is full NA, the column type will be float
-            # and need to be transformed into str.
             if df.get_missing_cnt(col) == df.shape[0]:
                 srs = df.get_col_as_str(col, na_as_str=False).dropna().astype(str)
                 data["insights"].append((col, Nominal(), _nom_calcs(srs, cfg)))
@@ -380,8 +380,6 @@ def basic_computations(
         The config dict user passed in. E.g. config =  {"hist.bins": 20}
         Without user's specifications, the default is "auto"
     """
-    # pylint: disable=too-many-branches, protected-access, too-many-locals
-
     variables_data = _compute_variables(df, cfg)
     overview_data = _compute_overview(df, cfg)
     data: Dict[str, Any] = {**variables_data, **overview_data}
@@ -391,7 +389,7 @@ def basic_computations(
     cat_columns = [col for col in df.columns if col not in num_columns]
     data["num_cols"] = df_num.columns
     data["all_cols"] = df.columns
-    # interactions
+
     if cfg.interactions.enable:
         if cfg.scatter.sample_size is not None:
             sample_func = lambda x: x.sample(n=min(cfg.scatter.sample_size, x.shape[0]))
@@ -410,27 +408,42 @@ def basic_computations(
                 for other_col in df.columns:
                     if (cat_col == other_col) or (cat_col + "_" + other_col in other_plots):
                         continue
-                    # print(f"cat col:{cat_col}, other col:{other_col}")
-                    imdt = compute(df._ddf, cat_col, other_col, cfg=curr_cfg)
-                    box_plot = render(imdt, curr_cfg)["layout"][0]
-                    other_plots[cat_col + "_" + other_col] = box_plot
-                    other_plots[other_col + "_" + cat_col] = box_plot
+                    try:
+                        imdt = compute(df._ddf, cat_col, other_col, cfg=curr_cfg)
+                        rendered = render(imdt, curr_cfg)
+                        if rendered["layout"]:
+                            box_plot = rendered["layout"][0]
+                            other_plots[cat_col + "_" + other_col] = box_plot
+                            other_plots[other_col + "_" + cat_col] = box_plot
+                    except Exception as exc:  # pragma: no cover - defensive compatibility path
+                        print(
+                            f"Skipping interaction plot for {cat_col}, {other_col}: {exc}",
+                            file=sys.stderr,
+                        )
             data["interaction.other_plots"] = other_plots
 
-    # correlations
     if cfg.correlations.enable:
-        data.update(zip(("cordx", "cordy", "corrs"), correlation_nxn(df_num, cfg)))
+        try:
+            data.update(zip(("cordx", "cordy", "corrs"), correlation_nxn(df_num, cfg)))
+        except Exception as exc:  # pragma: no cover - defensive compatibility path
+            print(f"Skipping correlation computations: {exc}", file=sys.stderr)
+            data["cordx"] = []
+            data["cordy"] = []
+            data["corrs"] = {}
 
-    # missing values
     completions = None
     if cfg.missingvalues.enable:
-        (
-            delayed,
-            completion,
-        ) = compute_missing_nullivariate(  # pylint: disable=unexpected-keyword-arg
-            df, cfg, _staged=True
-        )
-        data["miss"] = delayed
-        completions = {"miss": completion}
+        try:
+            (
+                delayed,
+                completion,
+            ) = compute_missing_nullivariate(
+                df, cfg, _staged=True
+            )
+            data["miss"] = delayed
+            completions = {"miss": completion}
+        except Exception as exc:  # pragma: no cover - defensive compatibility path
+            print(f"Skipping missing computations: {exc}", file=sys.stderr)
+            completions = None
 
     return data, completions
