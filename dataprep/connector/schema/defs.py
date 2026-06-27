@@ -12,11 +12,11 @@ from enum import Enum
 from pathlib import Path
 from threading import Thread
 from time import time
-from typing import Any, Dict, List, Optional, Set, Union
+from typing import Any, Dict, List, Literal, Optional, Set, Union
 from urllib.parse import parse_qs, urlparse
 
 from jinja2 import Environment, meta
-from pydantic import Field, root_validator
+from pydantic import Field, model_validator
 
 from ...utils import is_notebook
 from ..errors import InvalidAuthParams, MissingRequiredAuthParams
@@ -47,14 +47,14 @@ def validate_auth(required: Set[str], passed: Dict[str, Any]) -> None:
 
 
 class OffsetPaginationDef(BaseDef):
-    type: str = Field("offset", const=True)
+    type: Literal["offset"] = "offset"
     max_count: int
     limit_key: str
     offset_key: str
 
 
 class SeekPaginationDef(BaseDef):
-    type: str = Field("seek", const=True)
+    type: Literal["seek"] = "seek"
     max_count: int
     limit_key: str
     seek_id: str
@@ -62,7 +62,7 @@ class SeekPaginationDef(BaseDef):
 
 
 class PagePaginationDef(BaseDef):
-    type: str = Field("page", const=True)
+    type: Literal["page"] = "page"
     max_count: int
     limit_key: str
     page_key: str
@@ -74,7 +74,7 @@ class TokenLocation(str, Enum):
 
 
 class TokenPaginationDef(BaseDef):
-    type: str = Field("token", const=True)
+    type: Literal["token"] = "token"
     max_count: int
     limit_key: str
     token_location: TokenLocation
@@ -92,28 +92,29 @@ class FieldDef(BaseDef):
     template: Optional[str]
     remove_if_empty: bool
 
-    @root_validator(pre=True)
-    # pylint: disable=no-self-argument,no-self-use
-    def from_key_validation(cls, values: Dict[str, Any]) -> Any:
-        if "template" in values:
-            parsed_content = Environment().parse(values["template"])
-            variables = meta.find_undeclared_variables(parsed_content)  # type: ignore
+    @model_validator(mode="before")
+    @classmethod
+    def from_key_validation(cls, values: Any) -> Any:
+        if isinstance(values, dict):
+            if "template" in values:
+                parsed_content = Environment().parse(values["template"])
+                variables = meta.find_undeclared_variables(parsed_content)  # type: ignore
 
-            from_key = values.get("fromKey")
-            if isinstance(from_key, str):
-                from_key = {from_key}
-            elif from_key is None:
-                from_key = set()
-            elif isinstance(from_key, list):
-                from_key = set(from_key)
+                from_key = values.get("fromKey")
+                if isinstance(from_key, str):
+                    from_key = {from_key}
+                elif from_key is None:
+                    from_key = set()
+                elif isinstance(from_key, list):
+                    from_key = set(from_key)
+                else:
+                    raise NotImplementedError("Unreachable")
+
+                if len(set(variables) - from_key) != 0:
+                    raise ValueError(f"template requires {variables} exist in fromKey, got {from_key}")
             else:
-                raise NotImplementedError("Unreachable")
-
-            if len(set(variables) - from_key) != 0:
-                raise ValueError(f"template requires {variables} exist in fromKey, got {from_key}")
-        else:
-            if isinstance(values.get("fromKey"), list):
-                raise ValueError("from_key cannot be a list if template is not used.")
+                if isinstance(values.get("fromKey"), list):
+                    raise ValueError("from_key cannot be a list if template is not used.")
 
         return values
 
@@ -152,8 +153,8 @@ class HTTPServer(http.server.BaseHTTPRequestHandler):
 
 
 class OAuth2AuthorizationCodeAuthorizationDef(BaseDef):
-    type: str = Field("OAuth2", const=True)
-    grant_type: str = Field("AuthorizationCode", const=True)
+    type: Literal["OAuth2"] = "OAuth2"
+    grant_type: Literal["AuthorizationCode"] = "AuthorizationCode"
     scopes: List[str]
     auth_server_url: str
     token_server_url: str
@@ -239,8 +240,8 @@ class OAuth2AuthorizationCodeAuthorizationDef(BaseDef):
 
 
 class OAuth2ClientCredentialsAuthorizationDef(BaseDef):
-    type: str = Field("OAuth2", const=True)
-    grant_type: str = Field("ClientCredentials", const=True)
+    type: Literal["OAuth2"] = "OAuth2"
+    grant_type: Literal["ClientCredentials"] = "ClientCredentials"
     token_server_url: str
 
     def build(
@@ -283,7 +284,7 @@ class OAuth2ClientCredentialsAuthorizationDef(BaseDef):
 
 
 class QueryParamAuthorizationDef(BaseDef):
-    type: str = Field("QueryParam", const=True)
+    type: Literal["QueryParam"] = "QueryParam"
     key_param: str
 
     def build(
@@ -300,7 +301,7 @@ class QueryParamAuthorizationDef(BaseDef):
 
 
 class BearerAuthorizationDef(BaseDef):
-    type: str = Field("Bearer", const=True)
+    type: Literal["Bearer"] = "Bearer"
 
     @staticmethod
     def build(
@@ -316,7 +317,7 @@ class BearerAuthorizationDef(BaseDef):
 
 
 class HeaderAuthorizationDef(BaseDef):
-    type: str = Field("Header", const=True)
+    type: Literal["Header"] = "Header"
     key_name: str
     extra: Dict[str, str] = Field(default_factory=dict)
 
@@ -344,7 +345,7 @@ AuthorizationDef = Union[
 
 
 class BodyDef(BaseDef):
-    ctype: str = Field(regex=r"^(application/x-www-form-urlencoded|application/json)$")
+    ctype: str = Field(pattern=r"^(application/x-www-form-urlencoded|application/json)$")
     content: Dict[str, FieldDefUnion]
 
 
@@ -466,14 +467,14 @@ def merge_type(a: str, b: str) -> str:  # pylint: disable=invalid-name
 
 
 class ResponseDef(BaseDef):
-    ctype: str = Field("application/json", const=True)
+    ctype: Literal["application/json"] = "application/json"
     table_path: str
     schema_: Dict[str, SchemaFieldDef] = Field(alias="schema")
-    orient: str = Field(regex=r"^(records|split)$")
+    orient: str = Field(pattern=r"^(records|split)$")
 
 
 class ConfigDef(BaseDef):
-    version: int = Field(1, const=True)
+    version: Literal[1] = 1
     request: RequestDef
     examples: Optional[Dict[str, str]]
     response: ResponseDef
