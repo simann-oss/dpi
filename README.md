@@ -79,10 +79,10 @@ Install from a local checkout of this fork:
 pip install -e ".[arrow]"
 ```
 
-For development with Poetry:
+For development with uv:
 
 ```bash
-poetry install --with dev -E arrow
+uv sync --extra arrow --group dev
 ```
 
 ## EDA
