@@ -13,7 +13,7 @@ import pandas as pd
 dask.config.set({"dataframe.convert-string": False})
 
 
-def _install_scalar_compat_method(scalar_cls: Any, name: str, func: Any) -> None:
+def _install_scalar_compat_method(scalar_cls: Any, name: str, func: Any, force: bool = False) -> None:
     """Patch a scalar class method if it is safe to do so."""
     if scalar_cls is None or scalar_cls is object:
         return
@@ -21,7 +21,7 @@ def _install_scalar_compat_method(scalar_cls: Any, name: str, func: Any) -> None
     if not isinstance(scalar_cls, type):
         return
 
-    if hasattr(scalar_cls, name):
+    if hasattr(scalar_cls, name) and not force:
         return
 
     try:
@@ -53,8 +53,8 @@ def _install_dask_scalar_compat() -> None:
         return self
 
     for scalar_cls in scalar_classes:
-        _install_scalar_compat_method(scalar_cls, "unique", _unique)
-        _install_scalar_compat_method(scalar_cls, "any", _any)
+        _install_scalar_compat_method(scalar_cls, "unique", _unique, force=True)
+        _install_scalar_compat_method(scalar_cls, "any", _any, force=True)
 
 
 _install_dask_scalar_compat()

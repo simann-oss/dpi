@@ -41,12 +41,17 @@ def _calc_bivariate(
         raise RuntimeError("Not possible")
 
     if influences is not None and k is not None and k > 0:
-        influences = np.asarray(influences)
-        infidx = np.asarray(np.argsort(influences), dtype=int)
-        labels = np.full(len(influences), "=")
-        if len(labels) > 0:
+        influences = np.asarray(influences).reshape(-1)
+        labels = np.full(len(df_smp), "=")
+
+        usable = min(len(influences), len(labels))
+        if usable > 0:
+            infidx = np.asarray(np.argsort(influences[:usable]), dtype=int)
+            k = min(k, usable)
             labels[infidx[-k:]] = "-"
             labels[infidx[:k]] = "+"
+
+        result["data"] = result["data"].iloc[: len(labels)].copy()  # type: ignore
         result["data"]["influence"] = labels  # type: ignore
 
     return Intermediate(**result, visual_type="correlation_scatter")
@@ -70,7 +75,6 @@ def scatter_with_regression(
         sample_func,
         meta=df,
     )
-    # TODO influences should not be computed on a sample
     influences = (
         pearson_influence(
             df_smp[df.columns[0]].to_dask_array(lengths=True),
@@ -91,13 +95,10 @@ def pearson_influence(xarr: da.Array, yarr: da.Array) -> da.Array:
             f"The shape of xarr and yarr should be same, got {xarr.shape}, {yarr.shape}"
         )
 
-    # Fast calculating the influence for removing one element on the correlation
     n = xarr.shape[0]
 
     x2, y2 = da.square(xarr), da.square(yarr)
     xy = xarr * yarr
-
-    # The influence is vectorized on xarr and yarr, so we need to repeat all the sums for n times
 
     xsum = da.ones(n) * da.sum(xarr)
     ysum = da.ones(n) * da.sum(yarr)
@@ -105,7 +106,6 @@ def pearson_influence(xarr: da.Array, yarr: da.Array) -> da.Array:
     x2sum = da.ones(n) * da.sum(x2)
     y2sum = da.ones(n) * da.sum(y2)
 
-    # Note: in we multiply (n-1)^2 to both denominator and numerator to avoid divisions.
     numerator = (n - 1) * (xysum - xy) - (xsum - xarr) * (ysum - yarr)
 
     varx = (n - 1) * (x2sum - x2) - da.square(xsum - xarr)

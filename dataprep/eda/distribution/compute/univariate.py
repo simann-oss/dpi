@@ -10,7 +10,10 @@ import dask.array as da
 import dask.dataframe as dd
 import numpy as np
 import pandas as pd
-from dask.array.stats import chisquare, kurtosis, skew
+from scipy.stats import chisquare as scipy_chisquare
+from scipy.stats import kurtosis as scipy_kurtosis
+from scipy.stats import normaltest as scipy_normaltest
+from scipy.stats import skew as scipy_skew
 from nltk.stem import PorterStemmer, WordNetLemmatizer
 
 from ....assets.english_stopwords import english_stopwords as ess
@@ -28,7 +31,7 @@ from ...dtypes_v2 import (
 from ...intermediate import Intermediate
 from ...eda_frame import EDAFrame
 from .common import gen_new_df_with_used_cols
-from ...utils import _calc_line_dt, gaussian_kde, normaltest
+from ...utils import _calc_line_dt, gaussian_kde
 
 
 def compute_univariate(
@@ -39,20 +42,6 @@ def compute_univariate(
 ) -> Intermediate:
     """
     Compute functions for plot(df, x)
-
-    Parameters
-    ----------
-    df
-        DataFrame from which visualizations are generated
-    x
-        A column name from the DataFrame
-    cfg
-        Config instance
-    dtype: str or DType or dict of str or dict of DType, default None
-        Specify Data Types for designated column or all columns.
-        E.g.  dtype = {"a": Continuous, "b": "Nominal"} or
-        dtype = {"a": Continuous(), "b": "nominal"}
-        or dtype = Continuous() or dtype = "Continuous" or dtype = Continuous()
     """
 
     new_col_names, ndf = gen_new_df_with_used_cols(df, col, None, None)
@@ -74,9 +63,7 @@ def compute_univariate(
 
     elif isinstance(col_dtype, DateTime):
         data_dt: List[Any] = []
-        # stats
         data_dt.append(dask.delayed(calc_stats_dt)(frame.frame[x]))
-        # line chart
         if cfg.line.enable:
             data_dt.append(dask.delayed(_calc_line_dt)(frame.frame[[x]], cfg.line.unit))
             data, line = dask.compute(*data_dt)
@@ -96,22 +83,36 @@ def compute_univariate(
         raise ValueError(f"unprocessed type. col:{x}, type:{col_dtype}")
 
 
+def _to_pandas_series(srs: Union[dd.Series, pd.Series]) -> pd.Series:
+    """Convert a Dask or pandas Series to a pandas Series."""
+    if isinstance(srs, dd.Series):
+        return srs.compute()
+    return srs
+
+
+def _safe_normaltest(values: np.ndarray) -> Any:
+    """Run scipy normaltest, returning nan values when the sample is too small."""
+    if len(values) < 8:
+        return (np.nan, np.nan)
+    return scipy_normaltest(values)
+
+
 def nom_comps(srs: dd.Series, cfg: Config) -> Dict[str, Any]:
     """
     All computations required for plot(df, Nominal). Assume srs is string column.
     """
-    # pylint: disable=too-many-branches
     data: Dict[str, Any] = dict()
 
-    data["nrows"] = srs.shape[0]  # total rows
-    srs = srs.dropna()  # drop null values
-    grps = srs.value_counts(sort=False)  # counts of unique values in the series
-    data["geo"] = grps
-    data["nuniq"] = grps.shape[0]  # total number of groups
+    psrs = _to_pandas_series(srs)
+    data["nrows"] = len(psrs)
+    psrs = psrs.dropna().astype(str)
 
-    # compute bar and pie together unless the parameters are different
+    grps = psrs.value_counts(sort=False)
+    grps.name = psrs.name
+    data["geo"] = grps
+    data["nuniq"] = len(grps)
+
     if cfg.bar.enable or cfg.pie.enable or cfg.value_table.enable:
-        # select the largest or smallest groups
         data["bar"] = (
             grps.nlargest(cfg.bar.bars) if cfg.bar.sort_descending else grps.nsmallest(cfg.bar.bars)
         )
@@ -133,16 +134,21 @@ def nom_comps(srs: dd.Series, cfg: Config) -> Dict[str, Any]:
             data["value_table"] = grps.nlargest(cfg.value_table.ngroups)
 
         if cfg.insight.enable:
-            data["chisq"] = chisquare(grps.values)
+            data["chisq"] = scipy_chisquare(grps.values) if len(grps) else (np.nan, np.nan)
 
-    df = grps.reset_index()  # dataframe with group names and counts
+    df = grps.reset_index()
     if cfg.stats.enable or cfg.value_table.enable:
-        data.update(_calc_nom_stats(srs, df, data["nrows"], data["nuniq"]))
+        data.update(_calc_nom_stats(psrs, df, data["nrows"], data["nuniq"]))
     elif cfg.wordfreq.enable and cfg.insight.enable:
-        data["len_stats"] = {"Minimum": srs.str.len().min(), "Maximum": srs.str.len().max()}
+        data["len_stats"] = {"Minimum": psrs.str.len().min(), "Maximum": psrs.str.len().max()}
     if cfg.wordlen.enable:
-        lens = srs.str.len()
-        data["len_hist"] = da.histogram(lens, cfg.wordlen.bins, (lens.min(), lens.max()))
+        lens = psrs.str.len()
+        if len(lens) == 0 or lens.min() == lens.max():
+            bins = np.linspace(0, max(float(lens.max()) if len(lens) else 1.0, 1.0), cfg.wordlen.bins + 1)
+            counts = np.zeros(cfg.wordlen.bins, dtype=int)
+        else:
+            counts, bins = np.histogram(lens, cfg.wordlen.bins, (lens.min(), lens.max()))
+        data["len_hist"] = (counts, bins)
     if cfg.wordcloud.enable or cfg.wordfreq.enable:
         if all(
             getattr(cfg.wordcloud, att) == getattr(cfg.wordfreq, att)
@@ -173,7 +179,7 @@ def nom_comps(srs: dd.Series, cfg: Config) -> Dict[str, Any]:
                 cfg.wordcloud.stem,
             )
             data["word_cnts_cloud"] = word_freqs_cloud["word_cnts"]
-            data["nuniq_words_cloud"] = word_freqs["nuniq_words"]
+            data["nuniq_words_cloud"] = word_freqs_cloud["nuniq_words"]
 
         data["word_cnts_freq"] = word_freqs["word_cnts"]
         data["nwords_freq"] = word_freqs["nwords"]
@@ -185,88 +191,93 @@ def cont_comps(srs: dd.Series, cfg: Config) -> Dict[str, Any]:
     """
     All computations required for plot(df, Continuous)
     """
-    # pylint: disable=too-many-branches
     data: Dict[str, Any] = {}
 
-    data["nrows"] = srs.shape[0]  # total rows
-    srs = srs.dropna()
-    data["npres"] = srs.shape[0]  # number of present (not null) values
-    srs = srs[~srs.isin({np.inf, -np.inf})]  # remove infinite values
+    psrs = pd.to_numeric(_to_pandas_series(srs), errors="coerce")
+    data["nrows"] = len(psrs)
+    psrs = psrs.dropna()
+    data["npres"] = len(psrs)
+    psrs = psrs[~psrs.isin({np.inf, -np.inf})]
+
+    if len(psrs) == 0:
+        hist_range = (0.0, 1.0)
+        hist_values = np.array([], dtype=float)
+    else:
+        minv = float(psrs.min())
+        maxv = float(psrs.max())
+        if math.isclose(minv, maxv):
+            hist_range = (minv - 0.5, maxv + 0.5)
+        else:
+            hist_range = (minv, maxv)
+        hist_values = psrs.to_numpy(dtype=float)
+
     if cfg.hist.enable or cfg.qqnorm.enable and cfg.insight.enable:
-        data["hist"] = da.histogram(srs, cfg.hist.bins, (srs.min(), srs.max()))
+        data["hist"] = np.histogram(hist_values, cfg.hist.bins, hist_range)
         if cfg.insight.enable:
-            data["norm"] = normaltest(data["hist"][0])
+            data["norm"] = _safe_normaltest(data["hist"][0])
     if cfg.hist.enable and cfg.insight.enable:
-        data["chisq"] = chisquare(data["hist"][0])
-    # compute only the required amount of quantiles
+        data["chisq"] = scipy_chisquare(data["hist"][0]) if data["hist"][0].sum() else (np.nan, np.nan)
+
     if cfg.qqnorm.enable:
-        data["qntls"] = srs.quantile(np.linspace(0.01, 0.99, 99))
+        data["qntls"] = psrs.quantile(np.linspace(0.01, 0.99, 99))
     elif cfg.stats.enable:
-        data["qntls"] = srs.quantile([0.05, 0.25, 0.5, 0.75, 0.95])
+        data["qntls"] = psrs.quantile([0.05, 0.25, 0.5, 0.75, 0.95])
     elif cfg.box.enable:
-        data["qntls"] = srs.quantile([0.25, 0.5, 0.75])
+        data["qntls"] = psrs.quantile([0.25, 0.5, 0.75])
     if cfg.stats.enable or cfg.hist.enable and cfg.insight.enable:
-        data["skew"] = skew(srs)
+        data["skew"] = scipy_skew(hist_values) if len(hist_values) else np.nan
     if cfg.stats.enable or cfg.qqnorm.enable:
-        data["mean"] = srs.mean()
-        data["std"] = srs.std()
+        data["mean"] = float(psrs.mean()) if len(psrs) else np.nan
+        data["std"] = float(psrs.std()) if len(psrs) else np.nan
     if cfg.stats.enable:
-        data["min"] = srs.min()
-        data["max"] = srs.max()
-        data["nreals"] = srs.shape[0]
-        data["nzero"] = (srs == 0).sum()
-        data["nneg"] = (srs < 0).sum()
-        data["kurt"] = kurtosis(srs)
-        data["mem_use"] = srs.memory_usage(deep=True)
-    # compute the density histogram
+        data["min"] = float(psrs.min()) if len(psrs) else np.nan
+        data["max"] = float(psrs.max()) if len(psrs) else np.nan
+        data["nreals"] = len(psrs)
+        data["nzero"] = int((psrs == 0).sum())
+        data["nneg"] = int((psrs < 0).sum())
+        data["kurt"] = scipy_kurtosis(hist_values) if len(hist_values) else np.nan
+        data["mem_use"] = int(psrs.memory_usage(deep=True))
     if cfg.kde.enable:
-        # To avoid the singular matrix problem, gaussian_kde needs a non-zero std.
-        if not math.isclose(dask.compute(data["min"])[0], dask.compute(data["max"])[0]):
-            data["dens"] = da.histogram(srs, cfg.kde.bins, (srs.min(), srs.max()), density=True)
-            # gaussian kernel density estimate
-            data["kde"] = gaussian_kde(
-                srs.map_partitions(lambda x: x.sample(min(1000, x.shape[0])), meta=srs)
-            )
+        if len(psrs) > 1 and not math.isclose(float(psrs.min()), float(psrs.max())):
+            data["dens"] = np.histogram(hist_values, cfg.kde.bins, hist_range, density=True)
+            data["kde"] = gaussian_kde(psrs.sample(min(1000, len(psrs)), random_state=0).to_numpy())
         else:
             data["kde"] = None
     if cfg.box.enable:
-        data.update(_calc_box(srs, data["qntls"], cfg))
+        data.update(_calc_box(psrs, data["qntls"], cfg))
     if cfg.value_table.enable:
-        value_counts = srs.value_counts(sort=False)
-        data["nuniq"] = value_counts.shape[0]
+        value_counts = psrs.value_counts(sort=False)
+        data["nuniq"] = len(value_counts)
         data["value_table"] = value_counts.nlargest(cfg.value_table.ngroups)
     elif cfg.stats.enable:
-        data["nuniq"] = srs.nunique_approx()
+        data["nuniq"] = int(psrs.nunique())
 
     return data
 
 
-def _calc_box(srs: dd.Series, qntls: da.Array, cfg: Config) -> Dict[str, Any]:
+def _calc_box(srs: Union[dd.Series, pd.Series], qntls: Any, cfg: Config) -> Dict[str, Any]:
     """
     Box plot calculations
     """
-    # quartiles
-    data = {f"qrtl{i + 1}": qntls.loc[qnt].sum() for i, qnt in enumerate((0.25, 0.5, 0.75))}
+    psrs = _to_pandas_series(srs) if isinstance(srs, dd.Series) else srs
+    psrs = pd.to_numeric(psrs, errors="coerce").dropna()
 
-    # inter-quartile range
+    data = {f"qrtl{i + 1}": qntls.loc[qnt] for i, qnt in enumerate((0.25, 0.5, 0.75))}
+
     iqr = data["qrtl3"] - data["qrtl1"]
-    srs_iqr = srs[srs.between(data["qrtl1"] - 1.5 * iqr, data["qrtl3"] + 1.5 * iqr)]
-    # lower and upper whiskers
+    srs_iqr = psrs[psrs.between(data["qrtl1"] - 1.5 * iqr, data["qrtl3"] + 1.5 * iqr)]
     data["lw"], data["uw"] = srs_iqr.min(), srs_iqr.max()
 
-    # outliers
-    otlrs = srs[~srs.between(data["qrtl1"] - 1.5 * iqr, data["qrtl3"] + 1.5 * iqr)]
-    # randomly sample at most 100 outliers from each partition without replacement
-    smp_otlrs = otlrs.map_partitions(lambda x: x.sample(min(100, x.shape[0])), meta=otlrs)
-    data["otlrs"] = smp_otlrs.values
+    otlrs = psrs[~psrs.between(data["qrtl1"] - 1.5 * iqr, data["qrtl3"] + 1.5 * iqr)]
+    data["otlrs"] = otlrs.sample(min(100, len(otlrs)), random_state=0).values if len(otlrs) else np.array([])
     if cfg.insight.enable:
-        data["notlrs"] = otlrs.shape[0]
+        data["notlrs"] = len(otlrs)
 
     return data
 
 
 def _calc_word_freq(
-    df: dd.DataFrame,
+    df: pd.DataFrame,
     top_words: int,
     stopword: bool,
     lemmatize: bool,
@@ -276,49 +287,46 @@ def _calc_word_freq(
     Parse a categorical column of text data into words, then compute
     the frequency distribution of words and the total number of words.
     """
+    if df.empty:
+        return {"word_cnts": pd.Series(dtype=float), "nwords": 0, "nuniq_words": 0}
+
     col = df.columns[0]
+    cnt_col = df.columns[1]
 
     regex = rf"\b(?:{'|'.join(ess)})\b|[^\w+ ]" if stopword else r"[^\w+ ]"
-    # use a regex to replace stop words and non-alphanumeric characters with empty string
-    df[col] = df[col].str.replace(regex, "").str.lower().str.split()
-
-    # ".explode()" to "stack" all the words in a list into a new column
+    df[col] = df[col].astype(str).str.replace(regex, "", regex=True).str.lower().str.split()
     df = df.explode(col)
+    df = df.dropna(subset=[col])
 
-    # lemmatize and stem
-    if lemmatize or stem:
-        df[col] = df[col].dropna()
     if lemmatize:
-        df[col] = df[col].apply(WordNetLemmatizer().lemmatize, meta=object)
+        df[col] = df[col].apply(WordNetLemmatizer().lemmatize)
     if stem:
-        df[col] = df[col].apply(PorterStemmer().stem, meta=object)
+        df[col] = df[col].apply(PorterStemmer().stem)
 
-    word_cnts = df.groupby(col)[df.columns[1]].sum()  # counts of words, excludes null values
-    nwords = word_cnts.sum()  # total number of words
-    nuniq_words = word_cnts.shape[0]  # total unique words
-    fnl_word_cnts = word_cnts.nlargest(top_words)  # words with the highest frequency
+    word_cnts = df.groupby(col)[cnt_col].sum()
+    nwords = word_cnts.sum()
+    nuniq_words = len(word_cnts)
+    fnl_word_cnts = word_cnts.nlargest(top_words)
 
     return {"word_cnts": fnl_word_cnts, "nwords": nwords, "nuniq_words": nuniq_words}
 
 
 def _calc_nom_stats(
-    srs: dd.Series,
-    df: dd.DataFrame,
+    srs: pd.Series,
+    df: pd.DataFrame,
     nrows: int,
-    nuniq: dd.core.Scalar,
+    nuniq: int,
 ) -> Dict[str, Any]:
     """
     Calculate statistics for a nominal column
     """
-    # overview stats
     stats = {
         "nrows": nrows,
-        "npres": srs.shape[0],
+        "npres": len(srs),
         "nuniq": nuniq,
-        "mem_use": srs.memory_usage(deep=True),
+        "mem_use": int(srs.memory_usage(deep=True)),
         "first_rows": srs.reset_index(drop=True).loc[:4],
     }
-    # length stats
     leng = {
         "Mean": srs.str.len().mean(),
         "Standard Deviation": srs.str.len().std(),
@@ -326,10 +334,8 @@ def _calc_nom_stats(
         "Minimum": srs.str.len().min(),
         "Maximum": srs.str.len().max(),
     }
-    # letter stats
-    # computed on groupby-count:
-    # compute the statistic for each group then multiply by the count of the group
     grp, col = df.columns
+    df[grp] = df[grp].astype(str)
     lc_cnt = (df[grp].str.count(r"[a-z]") * df[col]).sum()
     uc_cnt = (df[grp].str.count(r"[A-Z]") * df[col]).sum()
     letter = {
@@ -348,21 +354,18 @@ def calc_stats_dt(srs: dd.Series) -> Dict[str, str]:
     """
     Calculate stats from a datetime column
     """
-    size = srs.shape[0]  # include nan
-    count = srs.count()  # exclude nan
-    # nunique_approx() has error when type is datetime
-    try:
-        uniq_count = srs.nunique_approx()
-    except:  # pylint: disable=W0702
-        uniq_count = srs.nunique()
+    psrs = _to_pandas_series(srs)
+    size = len(psrs)
+    count = psrs.count()
+    uniq_count = psrs.nunique()
     overview_dict = {
         "Distinct Count": uniq_count,
-        "Approximate Unique (%)": uniq_count / count,
+        "Approximate Unique (%)": uniq_count / count if count else np.nan,
         "Missing": size - count,
-        "Missing (%)": 1 - (count / size),
-        "Memory Size": srs.memory_usage(deep=True),
-        "Minimum": srs.min(),
-        "Maximum": srs.max(),
+        "Missing (%)": 1 - (count / size) if size else np.nan,
+        "Memory Size": int(psrs.memory_usage(deep=True)),
+        "Minimum": psrs.min(),
+        "Maximum": psrs.max(),
     }
 
     return overview_dict

@@ -21,37 +21,34 @@ from ...utils import cut_long_name
 def _as_scalar(value: Any) -> Any:
     """Convert computed scalar-like Dask/numpy values to plain Python scalars."""
     if isinstance(value, dict):
-        converted = [_as_scalar(v) for v in value.values()]
-        if len(converted) == 0:
-            return 0
-        if len(converted) == 1:
-            return converted[0]
-        if all(isinstance(v, (int, float, np.integer, np.floating)) for v in converted):
-            return sum(converted)
-        return converted
+        value = list(value.values())
 
     if isinstance(value, pd.Series):
-        if value.empty:
-            return 0
-        if len(value) == 1:
-            return _as_scalar(value.iloc[0])
-        if pd.api.types.is_numeric_dtype(value):
-            return _as_scalar(value.sum())
-        return value.tolist()
+        value = value.to_numpy()
 
     if isinstance(value, pd.DataFrame):
-        arr = value.to_numpy()
-        return _as_scalar(arr)
+        value = value.to_numpy()
 
     if isinstance(value, (list, tuple)):
-        converted = [_as_scalar(v) for v in value]
-        if len(converted) == 0:
+        flattened = []
+        for item in value:
+            item = _as_scalar(item)
+            if isinstance(item, list):
+                flattened.extend(item)
+            else:
+                flattened.append(item)
+
+        if len(flattened) == 0:
             return 0
-        if len(converted) == 1:
-            return converted[0]
-        if all(isinstance(v, (int, float, np.integer, np.floating)) for v in converted):
-            return sum(converted)
-        return converted
+        if len(flattened) == 1:
+            return flattened[0]
+        try:
+            arr = np.asarray(flattened, dtype=float)
+            if arr.size == 0:
+                return 0
+            return arr.sum().item()
+        except Exception:
+            return flattened
 
     try:
         arr = np.asarray(value)
@@ -61,8 +58,11 @@ def _as_scalar(value: Any) -> Any:
             return 0
         if arr.size == 1:
             return arr.reshape(-1)[0].item()
-        if np.issubdtype(arr.dtype, np.number):
-            return arr.sum().item()
+        try:
+            numeric = np.asarray(value, dtype=float)
+            return numeric.sum().item()
+        except Exception:
+            return arr.reshape(-1).tolist()
     except Exception:
         pass
 
@@ -159,11 +159,11 @@ def _compute_missing_nullivariate(df: EDAFrame, cfg: Config) -> Generator[Any, A
 
         missing_stat = {
             "Missing Cells": cnt,
-            "Missing Cells (%)": str(round(miss_perc * 100, 1)) + "%",
+            "Missing Cells (%)": str(round(float(miss_perc) * 100, 1)) + "%",
             "Missing Columns": col_cnt,
             "Missing Rows": row_cnt,
-            "Avg Missing Cells per Column": round(avg_col, 2),
-            "Avg Missing Cells per Row": round(avg_row, 2),
+            "Avg Missing Cells per Column": round(float(avg_col), 2),
+            "Avg Missing Cells per Row": round(float(avg_row), 2),
         }
 
     if cfg.insight.enable:
@@ -203,11 +203,11 @@ def _compute_missing_nullivariate(df: EDAFrame, cfg: Config) -> Generator[Any, A
                 "Bar Chart": [
                     top_miss_col
                     + " contain the most missing values with rate "
-                    + str(round(most_col[1] * 100, 1))
+                    + str(round(float(most_col[1]) * 100, 1))
                     + "%",
                     top_miss_row
                     + " contain the most missing columns with rate "
-                    + str(round(most_row[1] * 100, 1))
+                    + str(round(float(most_row[1]) * 100, 1))
                     + "%",
                 ]
             },
