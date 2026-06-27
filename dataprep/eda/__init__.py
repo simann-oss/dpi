@@ -3,6 +3,10 @@ dataprep.eda
 ============
 """
 
+from ._compat import install as _install_dependency_compat
+
+_install_dependency_compat()
+
 from bokeh.io import output_notebook
 
 from ..utils import is_notebook

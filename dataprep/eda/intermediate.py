@@ -2,7 +2,7 @@
 Intermediate class
 """
 
-from typing import Any, Dict, Tuple, Union, Optional
+from typing import Any, Dict, Tuple, Union, Optional, List
 
 from pathlib import Path
 import json
@@ -10,13 +10,13 @@ import os
 import numpy as np
 import pandas as pd
 
-from .dtypes_v2 import Continuous, Nominal, SmallCardNum
+from .dtypes_v2 import DType
 
 
 class Intermediate(Dict[str, Any]):
     """This class contains intermediate results."""
 
-    visual_type: str
+    visual_type: Optional[str]
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         if (
@@ -72,104 +72,54 @@ class Intermediate(Dict[str, Any]):
             path = str(Path.cwd()) + "/imdt.json"
             saved_file_path = Path(path).expanduser()
 
-        # pylint: disable=no-member
         inter_dict: Dict[str, Any] = {}
         for key in self.keys():
             inter_dict[key] = self[key]
         self._standardize_type(inter_dict)
-        with open(path, "w") as outfile:
+        with open(path, "w", encoding="utf-8") as outfile:
             json.dump(inter_dict, outfile, indent=4)
         print(f"Intermediate has been saved to {saved_file_path}!")
 
     def _standardize_type(self, inter_dict: Dict[str, Any]) -> None:
-        # pylint: disable=too-many-nested-blocks, too-many-branches
         """
         In order to make intermediate could be saved as json file,
-        check the type of data contained in the intermediate
-
-        Parameters
-        ----------
-        inter_dict: Dict[str, Any], default "Intermediate"
-            The intermediate result
-        Returns
-        -------
-
+        check the type of data contained in the intermediate.
         """
-        for key in inter_dict:
-            if isinstance(inter_dict[key], dict):
-                self._standardize_type(inter_dict[key])
-            elif isinstance(
-                inter_dict[key],
-                (
-                    np.int_,
-                    np.intc,
-                    np.intp,
-                    np.int8,
-                    np.int16,
-                    np.int32,
-                    np.int64,
-                    np.uint8,
-                    np.uint16,
-                    np.uint32,
-                    np.uint64,
-                ),
-            ):
-                inter_dict[key] = int(inter_dict[key])
-            elif isinstance(inter_dict[key], (np.float_, np.float16, np.float32, np.float64)):
-                inter_dict[key] = float(inter_dict[key])
-            elif isinstance(inter_dict[key], (np.ndarray,)):
-                inter_dict[key] = inter_dict[key].tolist()
-            elif isinstance(inter_dict[key], tuple):
-                inter_dict[key] = list(inter_dict[key])
-                for index in range(len(inter_dict[key])):
-                    if isinstance(inter_dict[key][index], (np.ndarray,)):
-                        inter_dict[key][index] = inter_dict[key][index].tolist()
-                inter_dict[key] = tuple(inter_dict[key])
-            elif isinstance(inter_dict[key], pd.DataFrame):
-                inter_dict[key] = inter_dict[key].to_dict()
-            elif isinstance(inter_dict[key], list):
-                for idx, value in enumerate(inter_dict[key]):
-                    if isinstance(value, tuple):
-                        value = list(value)
-                        for list_idx, list_value in enumerate(value):
-                            if isinstance(list_value, Continuous):
-                                value[list_idx] = "Continuous"
-                            elif isinstance(list_value, Nominal):
-                                value[list_idx] = "Nominal"
-                            elif isinstance(list_value, SmallCardNum):
-                                value[list_idx] = "SmallCardNum"
-                            elif isinstance(value[list_idx], tuple):
-                                ndy_value = list(list_value)
-                                for ndy_idx, ndy_val in enumerate(ndy_value):
-                                    if isinstance(ndy_val, (np.ndarray,)):
-                                        ndy_value[ndy_idx] = ndy_val.tolist()
-                                    elif isinstance(ndy_val, pd.DataFrame):
-                                        ndy_value[ndy_idx] = ndy_val.to_dict()
-                                    elif isinstance(
-                                        ndy_value[ndy_idx],
-                                        (
-                                            np.int_,
-                                            np.intc,
-                                            np.intp,
-                                            np.int8,
-                                            np.int16,
-                                            np.int32,
-                                            np.int64,
-                                            np.uint8,
-                                            np.uint16,
-                                            np.uint32,
-                                            np.uint64,
-                                        ),
-                                    ):
-                                        ndy_value[ndy_idx] = int(ndy_val)
-                                value[list_idx] = tuple(ndy_value)
-                            else:
-                                pass
-                    elif isinstance(value, (np.ndarray,)):
-                        inter_dict[key][idx] = value.tolist()
-                    inter_dict[key][idx] = tuple(value)
-            else:
-                pass
+        for key, value in list(inter_dict.items()):
+            inter_dict[key] = self._standardize_value(value)
+
+    def _standardize_value(self, value: Any) -> Any:
+        if isinstance(value, dict):
+            return {str(k): self._standardize_value(v) for k, v in value.items()}
+
+        if isinstance(value, DType):
+            return value.__class__.__name__
+
+        if isinstance(value, np.integer):
+            return int(value)
+
+        if isinstance(value, np.floating):
+            return float(value)
+
+        if isinstance(value, np.ndarray):
+            return value.tolist()
+
+        if isinstance(value, pd.DataFrame):
+            return value.to_dict()
+
+        if isinstance(value, pd.Series):
+            return value.to_dict()
+
+        if isinstance(value, pd.Index):
+            return value.tolist()
+
+        if isinstance(value, tuple):
+            return [self._standardize_value(item) for item in value]
+
+        if isinstance(value, list):
+            return [self._standardize_value(item) for item in value]
+
+        return value
 
 
 class ColumnsMetadata:
@@ -185,7 +135,7 @@ class ColumnsMetadata:
         col, vtype = key
         if (
             isinstance(val, (tuple, list, dict))
-            and vtype not in self.metadata.columns  # pylint: disable=unsupported-membership-test
+            and vtype not in self.metadata.columns
         ):
             self.metadata[vtype] = pd.Series(dtype="object")
 

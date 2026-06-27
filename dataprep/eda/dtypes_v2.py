@@ -158,10 +158,7 @@ def detect_dtype(
         all columns. E.g.  known_dtype = {"a": Continuous, "b": "Nominal"} or
         known_dtype = {"a": Continuous(), "b": "nominal"} or
         known_dtype = Continuous() or known_dtype = "Continuous" or known_dtype = Continuous()
-    detect_small_distinct: bool, default True
-        Whether to detect numerical columns with small distinct values as categorical column.
     """
-
     if not known_dtype:
         return detect_without_known(col, head)
 
@@ -191,6 +188,7 @@ def map_dtype(dtype: DType) -> DType:
         isinstance(dtype, Numerical) is True
         and isinstance(dtype, Continuous) is False
         and isinstance(dtype, Discrete) is False
+        and isinstance(dtype, SmallCardNum) is False
     ):
         return Continuous()
     else:
@@ -204,7 +202,6 @@ def detect_without_known(col: Union[dd.Series, pd.Series], head: pd.Series) -> D
     """
 
     if is_continuous(col.dtype):
-        # detect as categorical if distinct value is small
         if isinstance(col, dd.Series):
             nuniques = col.nunique_approx().compute()
         elif isinstance(col, pd.Series):
@@ -237,55 +234,61 @@ def normalize_dtype(dtype_repr: Any) -> DType:
     """
     This function normalizes a dtype repr.
     """
-    normalized: DType
     str_dic = {
         "Categorical": Categorical,
         "Ordinal": Ordinal,
         "Nominal": Nominal,
         "Numerical": Numerical,
         "Continuous": Continuous,
+        "SmallCardNum": SmallCardNum,
         "Discrete": Discrete,
         "DateTime": DateTime,
         "Text": Text,
+        "GeoGraphy": GeoGraphy,
+        "GeoPoint": GeoPoint,
     }
     for str_dtype, dtype in str_dic.items():
         if isinstance(dtype_repr, str):
             if dtype_repr.lower() == str_dtype.lower():
-                normalized = dtype()
-                break
+                return dtype()
 
         elif isinstance(dtype_repr, dtype):
-            normalized = dtype_repr
-            break
+            return dtype_repr
 
         elif dtype_repr == dtype:
-            normalized = dtype()
-            break
+            return dtype()
 
-    return normalized
+    raise ValueError(f"Unknown dtype representation: {dtype_repr!r}")
 
 
 def is_nominal(dtype: Any) -> bool:
     """
     Given a type, return if that type is a nominal type
     """
-
     if is_continuous(dtype) or is_datetime(dtype):
         return False
 
-    if isinstance(dtype, np.dtype):
-        dtype = dtype.type
+    try:
+        if pd.api.types.is_bool_dtype(dtype) or pd.api.types.is_string_dtype(dtype):
+            return True
+    except TypeError:
+        pass
 
-        return any(issubclass(dtype, c) for c in CATEGORICAL_NUMPY_DTYPES)
-    else:
-        return any(isinstance(dtype, c) for c in CATEGORICAL_PANDAS_DTYPES)
+    if isinstance(dtype, np.dtype):
+        dtype_type = dtype.type
+        return any(issubclass(dtype_type, c) for c in CATEGORICAL_NUMPY_DTYPES)
+
+    return any(isinstance(dtype, c) for c in CATEGORICAL_PANDAS_DTYPES + STRING_PANDAS_DTYPES)
 
 
 def is_geography(head: pd.Series) -> bool:
     """
     Given a column, return if its type is a geography type
     """
-    geo_ratio: float = np.sum(validate_country(head)) / head.shape[0]
+    sample = head.dropna()
+    if sample.shape[0] == 0:
+        return False
+    geo_ratio: float = float(np.sum(validate_country(sample))) / sample.shape[0]
     return geo_ratio > 0.8
 
 
@@ -293,8 +296,10 @@ def is_geopoint(head: pd.Series) -> bool:
     """
     Given a column, return if its type is a geopoint type
     """
-    lat_long = pd.Series(head, dtype="string")
-    lat_long_ratio: float = np.sum(validate_lat_long(lat_long)) / lat_long.shape[0]
+    lat_long = pd.Series(head.dropna(), dtype="string")
+    if lat_long.shape[0] == 0:
+        return False
+    lat_long_ratio: float = float(np.sum(validate_lat_long(lat_long))) / lat_long.shape[0]
     return lat_long_ratio > 0.8
 
 
@@ -302,19 +307,22 @@ def is_continuous(dtype: Any) -> bool:
     """
     Given a type, return if that type is a continuous type
     """
-    dtype = dtype.type
-    return any(issubclass(dtype, c) for c in NUMERICAL_NUMPY_DTYPES)
+    try:
+        if pd.api.types.is_bool_dtype(dtype):
+            return False
+        return bool(pd.api.types.is_numeric_dtype(dtype))
+    except TypeError:
+        return False
 
 
 def is_datetime(dtype: Any) -> bool:
     """
     Given a type, return if that type is a datetime type
     """
-    if isinstance(dtype, np.dtype):
-        dtype = dtype.type
-        return any(issubclass(dtype, c) for c in DATETIME_NUMPY_DTYPES)
-    else:
-        return any(isinstance(dtype, c) for c in DATETIME_PANDAS_DTYPES)
+    try:
+        return bool(pd.api.types.is_datetime64_any_dtype(dtype))
+    except TypeError:
+        return isinstance(dtype, tuple(DATETIME_PANDAS_DTYPES))
 
 
 def is_pandas_categorical(dtype: Any) -> bool:
@@ -336,7 +344,7 @@ def string_dtype_to_object(df: dd.DataFrame) -> dd.DataFrame:
 
 
 def drop_null(
-    var: Union[dd.Series, pd.DataFrame, dd.DataFrame]
+    var: Union[dd.Series, pd.Series, pd.DataFrame, dd.DataFrame]
 ) -> Union[pd.Series, dd.Series, pd.DataFrame, dd.DataFrame]:
     """
     Drop the null values (specified in NULL_VALUES) from a series or DataFrame

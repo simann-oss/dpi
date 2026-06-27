@@ -41,10 +41,7 @@ class EDAFrame:
     df
         The DataFrame
     dtype: str or DType or dict of str or dict of DType, default None
-        Specify Data Types for designated column or all columns.
-        E.g.  dtype = {"a": Continuous, "b": "Nominal"} or
-        dtype = {"a": Continuous(), "b": "nominal"}
-        or dtype = Continuous() or dtype = "Continuous" or dtype = Continuous()
+        Specify Data Types for designated columns or all columns.
     repartition
         Whether to repartition the DataFrame into 128M chunks.
     """
@@ -61,7 +58,6 @@ class EDAFrame:
 
         _suppress_warnings()
 
-        # Init. instance attribute.
         self._ddf: Optional[dd.DataFrame] = None
         self._values: Optional[da.Array] = None
         self._nulls: Optional[Union[da.Array, np.ndarray]] = None
@@ -90,12 +86,8 @@ class EDAFrame:
         if isinstance(df, (dd.Series, pd.Series)):
             df = df.to_frame()
 
-        org_index = df.index
-        org_columns = df.columns
+        df = df.copy()
 
-        # if index is object type, convert it to string
-        # to make sure the element is comparable. Otherwise it will throw
-        # error when dask divide and sort data by index.
         if df.index.dtype == object:
             df.index = df.index.astype(str)
 
@@ -106,45 +98,39 @@ class EDAFrame:
         elif isinstance(df, pd.DataFrame):
             if repartition:
                 df_size = df.memory_usage(deep=True).sum()
-                npartitions = ceil(df_size / 128 / 1024 / 1024)
+                npartitions = max(1, ceil(df_size / 128 / 1024 / 1024))
                 ddf = dd.from_pandas(df, npartitions=npartitions)
             else:
-                ddf = dd.from_pandas(df, chunksize=-1)
+                ddf = dd.from_pandas(df, npartitions=1)
         else:
             raise ValueError(f"{type(df)} not supported")
 
         self._eda_dtypes = _detect_dtypes(ddf, dtype)
 
-        # Transform categorical column to string for non-na values.
         for col in ddf.columns:
             if isinstance(self._eda_dtypes[col], (Nominal, GeoGraphy)):
                 ddf[col] = ddf[col].apply(_to_str_if_not_na, meta=(col, "object"))
-
-            # transform pandas extension type to the numpy type,
-            # to avoid computation issue of pandas type, e.g., #733.
-            elif issubclass(type(ddf[col].dtype), pd.api.extensions.ExtensionDtype):
-                ddf[col] = ddf[col].astype(ddf[col].dtype.type)
+            elif isinstance(ddf[col].dtype, pd.api.extensions.ExtensionDtype):
+                ddf[col] = _maybe_cast_extension_series(ddf[col])
 
         self._ddf = ddf.persist()
         self._columns = self._ddf.columns
         self._values = self._ddf.to_dask_array(lengths=True)
 
-        # compute meta for null values
         dd_null = self._ddf.isnull()
         self._nulls = dd_null.to_dask_array()
         self._nulls._chunks = self.values.chunks
         pd_null = dd_null.compute()
         nulls_cnt = {}
         for col in self._ddf.columns:
-            nulls_cnt[col] = pd_null[col].sum()
+            nulls_cnt[col] = int(pd_null[col].sum())
         self._nulls_cnt = nulls_cnt
-
-        df.index = org_index
-        df.columns = org_columns
 
     @property
     def columns(self) -> pd.Index:
         """Return the columns of the DataFrame."""
+        if self._columns is None:
+            return pd.Index([])
         return self._columns
 
     @property
@@ -158,23 +144,32 @@ class EDAFrame:
     @property
     def nulls(self) -> da.Array:
         """Return the nullity array of the data."""
-        return self._nulls
+        if self._nulls is None:
+            return da.from_array(np.empty((0, 0), dtype=bool), chunks=(1, 1))
+        return cast(da.Array, self._nulls)
 
     @property
     def shape(self) -> Tuple[int, int]:
         """Return the shape of the data"""
         if self._shape is None:
-            self._shape = cast(Tuple[int, int], self.values.shape)
+            if self._values is None:
+                self._shape = (0, 0)
+            else:
+                self._shape = cast(Tuple[int, int], self.values.shape)
         return self._shape
 
     @property
     def values(self) -> da.Array:
         """Return the array representation of the data."""
+        if self._values is None:
+            return da.from_array(np.empty((0, 0)), chunks=(1, 1))
         return self._values
 
     @property
     def frame(self) -> dd.DataFrame:
         """Return the underlying dataframe."""
+        if self._ddf is None:
+            raise RuntimeError("dataframe is empty")
         return self._ddf
 
     def head(self, n: int = 5) -> pd.DataFrame:
@@ -186,19 +181,18 @@ class EDAFrame:
     def get_col_as_str(self, col: str, na_as_str: bool = False) -> dd.Series:
         """
         Return the column as string column.
-        If na_as_str is True, then NA vlaues will also be transformed to str,
+        If na_as_str is True, then NA values will also be transformed to str,
         otherwise it is kept as NA.
         """
         if self._ddf is None:
             raise RuntimeError("dataframe is empty!")
 
-        if (self._columns is None) or (col not in self._columns):
+        if col not in self.columns:
             raise RuntimeError(f"column is not exists: {col}")
 
         if (col, na_as_str) in self._str_col_cache:
             return self._str_col_cache[(col, na_as_str)]
 
-        # The case for directly return
         if (isinstance(self._eda_dtypes[col], (Nominal, GeoGraphy))) and (
             (na_as_str and self.get_missing_cnt(col) == 0) or (not na_as_str)
         ):
@@ -230,7 +224,7 @@ class EDAFrame:
         if self._ddf is None:
             raise RuntimeError("dataframe is empty")
 
-        subdf = self._ddf.select_dtypes(include)  # pylint: disable=W0212
+        subdf = self._ddf.select_dtypes(include)
         return self[subdf.columns]
 
     def select_num_columns(self) -> "EDAFrame":
@@ -247,15 +241,15 @@ class EDAFrame:
         if isinstance(indexer, str):
             indexer = [indexer]
 
-        subdf = self._ddf[indexer]  # pylint: disable=W0212
+        subdf = self._ddf[indexer]
         cidx = [self.columns.get_loc(col) for col in subdf.columns]
         df = EDAFrame()
         df._ddf = subdf
         df._columns = subdf.columns
-        df._values = self.values[:, cidx]  # pylint: disable=W0212
-        df._nulls = self.nulls[:, cidx]  # pylint: disable=W0212
+        df._values = self.values[:, cidx]
+        df._nulls = self.nulls[:, cidx]
         if self._head is not None:
-            df._head = self.head()[subdf.columns]  # pylint: disable=W0212
+            df._head = self.head()[subdf.columns]
 
         eda_dtypes: Dict[str, DType] = {}
         str_col_cache: Dict[Tuple[str, bool], dd.Series] = {}
@@ -272,9 +266,8 @@ class EDAFrame:
         df._nulls_cnt = nulls_cnt
 
         if df.shape[1] != 0:
-            # coerce the array to it's minimal type
             dtype = reduce(np.promote_types, df.dtypes.values)
-            if df._values.dtype != dtype:
+            if df._values is not None and df._values.dtype != dtype:
                 df._values = df._values.astype(dtype)
 
         return df
@@ -307,6 +300,39 @@ def _to_str_if_not_na(obj: Any) -> Any:
     Otherwise when a cell is tuple or list it will throw an error.
     """
     return obj if libmissing.checknull(obj) else str(obj)
+
+
+def _maybe_cast_extension_series(srs: dd.Series) -> dd.Series:
+    """
+    Cast extension dtypes to NumPy dtypes only when it is safe.
+
+    Pandas 2.x uses extension dtypes much more frequently. Some Dask/numpy
+    operations work better with NumPy dtypes, but nullable extension dtypes can
+    fail when cast if missing values are present. In that case, keep the original
+    extension dtype.
+    """
+    dtype = srs.dtype
+
+    passthrough = [
+        pd.StringDtype,
+        pd.CategoricalDtype,
+        pd.DatetimeTZDtype,
+        pd.PeriodDtype,
+    ]
+    if hasattr(pd, "ArrowDtype"):
+        passthrough.append(pd.ArrowDtype)
+
+    if any(isinstance(dtype, dtype_cls) for dtype_cls in passthrough):
+        return srs
+
+    numpy_type = getattr(dtype, "type", None)
+    if numpy_type is None:
+        return srs
+
+    try:
+        return srs.astype(numpy_type)
+    except (TypeError, ValueError):
+        return srs
 
 
 def _detect_dtypes(df: dd.DataFrame, known_dtype: Optional[DTypeDef] = None) -> Dict[str, DType]:
