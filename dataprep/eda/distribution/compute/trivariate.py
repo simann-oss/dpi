@@ -1,9 +1,10 @@
 """Computations for plot(df, x, y, z)."""
 
-from typing import Optional
+from typing import Optional, Union
 
 import dask
 import dask.dataframe as dd
+import pandas as pd
 
 from ...configs import Config
 from ...dtypes_v2 import (
@@ -14,7 +15,6 @@ from ...dtypes_v2 import (
     GeoGraphy,
     SmallCardNum,
     GeoPoint,
-    Union,
 )
 from ...intermediate import Intermediate
 from ...eda_frame import EDAFrame
@@ -22,7 +22,7 @@ from ...utils import _calc_line_dt
 
 
 def compute_trivariate(
-    df: Union[dd.DataFrame, dd.DataFrame],
+    df: Union[pd.DataFrame, dd.DataFrame],
     col1: str,
     col2: str,
     col3: str,
@@ -107,7 +107,7 @@ def compute_trivariate(
     # line chart
     data = dask.compute(
         dask.delayed(_calc_line_dt)(
-            df, cfg.line.unit, cfg.line.agg, cfg.line.ngroups, cfg.line.sort_descending
+            tmp_df, cfg.line.unit, cfg.line.agg, cfg.line.ngroups, cfg.line.sort_descending
         )
     )
     return Intermediate(

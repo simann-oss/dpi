@@ -110,7 +110,7 @@ def compute_bivariate(
     elif _check_type_combination((xtype, ytype), (DateTime, Continuous)):
         x, y = (x, y) if isinstance(xtype, DateTime) else (y, x)
         tmp_df = frame.frame[[x, y]].dropna()
-        dtnum: Dict[Str, Any] = {}
+        dtnum: Dict[str, Any] = {}
         # line chart
         if cfg.line.enable:
             dtnum["linedata_agg"] = dask.delayed(_calc_line_dt)(
@@ -405,6 +405,8 @@ def _calc_box_dt(df: dd.DataFrame, unit: str) -> Tuple[pd.DataFrame, List[str], 
     unit
         The unit of time over which to group the values
     """
+    if isinstance(df, dd.DataFrame):
+        df = df.compute()
 
     x, y = df.columns[0], df.columns[1]  # time column
     unit = _get_timeunit(df[x].min(), df[x].max(), 10) if unit == "auto" else unit
@@ -453,6 +455,8 @@ def _calc_stacked_dt(
         Use the largest or smallest groups in the categorical column
     """
     # pylint: disable=too-many-locals
+    if isinstance(df, dd.DataFrame):
+        df = df.compute()
 
     x, y = df.columns[0], df.columns[1]  # time column
     unit = _get_timeunit(df[x].min(), df[x].max(), 10) if unit == "auto" else unit

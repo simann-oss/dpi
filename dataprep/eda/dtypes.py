@@ -9,7 +9,6 @@ import dask.dataframe as dd
 import numpy as np
 import pandas as pd
 from ..clean import validate_country, validate_lat_long
-from ..errors import UnreachableError
 
 CATEGORICAL_NUMPY_DTYPES = [bool, object]
 CATEGORICAL_PANDAS_DTYPES = [pd.CategoricalDtype, pd.PeriodDtype]
@@ -149,8 +148,8 @@ def detect_dtype(
     known_dtype: Optional[Union[Dict[str, Union[DType, str]], DType]], default None
         A dictionary or single DType given by users to specify the types for designated columns or
         all columns. E.g.  known_dtype = {"a": Continuous, "b": "Nominal"} or
-        known_dtype = {"a": Continuous(), "b": "nominal"} or
-        known_dtype = Continuous() or known_dtype = "Continuous" or known_dtype = Continuous()
+        known_dtype = {"a": Continuous(), "b": "nominal"} or known_dtype = Continuous() or
+        known_dtype = "Continuous" or known_dtype = Continuous()
     detect_small_distinct: bool, default True
         Whether to detect numerical columns with small distinct values as categorical column.
     """
@@ -194,28 +193,28 @@ def detect_without_known(col: dd.Series, detect_small_distinct: bool) -> DType:
     """
     This function detects dtypes of column when users didn't specify.
     """
+    if is_continuous(col.dtype):
+        if detect_small_distinct:
+            try:
+                nuniques = col.nunique_approx().compute()
+            except AttributeError:
+                nuniques = col.nunique().compute()
+            if nuniques < 10:
+                return Nominal()
+            return Continuous()
+        return Continuous()
+
+    if is_datetime(col.dtype):
+        return DateTime()
+
     if is_nominal(col.dtype):
         if is_geography(col):
             return GeoGraphy()
         if is_geopoint(col):
             return GeoPoint()
-        else:
-            return Nominal()
+        return Nominal()
 
-    elif is_continuous(col.dtype):
-        if detect_small_distinct:
-            nuniques = col.nunique_approx().compute()
-            if nuniques < 10:
-                return Nominal()
-            else:
-                return Continuous()
-        else:
-            return Continuous()
-
-    elif is_datetime(col.dtype):
-        return DateTime()
-    else:
-        raise UnreachableError
+    return Nominal()
 
 
 def is_dtype(dtype1: Any, dtype2: DType) -> bool:
@@ -285,10 +284,19 @@ def is_geography(col: Union[dd.Series, pd.Series]) -> bool:
     """
     Given a column, return if its type is a geography type
     """
-    geo = _series_head(col).dropna()
+    try:
+        geo = _series_head(col).dropna().map(str)
+    except Exception:
+        return False
+
     if geo.shape[0] == 0:
         return False
-    geo_ratio: float = float(np.sum(validate_country(geo))) / geo.shape[0]
+
+    try:
+        geo_ratio: float = float(np.sum(validate_country(geo))) / geo.shape[0]
+    except Exception:
+        return False
+
     return geo_ratio > 0.8
 
 
@@ -296,10 +304,19 @@ def is_geopoint(col: Union[dd.Series, pd.Series]) -> bool:
     """
     Given a column, return if its type is a geopoint type
     """
-    lat_long = pd.Series(_series_head(col).dropna(), dtype="string")
+    try:
+        lat_long = pd.Series(_series_head(col).dropna().map(str), dtype="string")
+    except Exception:
+        return False
+
     if lat_long.shape[0] == 0:
         return False
-    lat_long_ratio: float = float(np.sum(validate_lat_long(lat_long))) / lat_long.shape[0]
+
+    try:
+        lat_long_ratio: float = float(np.sum(validate_lat_long(lat_long))) / lat_long.shape[0]
+    except Exception:
+        return False
+
     return lat_long_ratio > 0.8
 
 
@@ -379,5 +396,5 @@ def get_dtype_cnts_and_num_cols(
         elif is_dtype(col_dtype, GeoPoint()):
             dtype_cnts["GeoPoint"] += 1
         else:
-            raise NotImplementedError
+            dtype_cnts["Categorical"] += 1
     return dtype_cnts, num_cols

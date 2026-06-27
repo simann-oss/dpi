@@ -40,13 +40,13 @@ def _calc_bivariate(
     if (influences is None) != (k is None):
         raise RuntimeError("Not possible")
 
-    if influences is not None and k is not None:
-        infidx = np.argsort(influences)
+    if influences is not None and k is not None and k > 0:
+        influences = np.asarray(influences)
+        infidx = np.asarray(np.argsort(influences), dtype=int)
         labels = np.full(len(influences), "=")
-        # pylint: disable=invalid-unary-operand-type
-        labels[infidx[-k:]] = "-"  # type: ignore
-        # pylint: enable=invalid-unary-operand-type
-        labels[infidx[:k]] = "+"
+        if len(labels) > 0:
+            labels[infidx[-k:]] = "-"
+            labels[infidx[:k]] = "+"
         result["data"]["influence"] = labels  # type: ignore
 
     return Intermediate(**result, visual_type="correlation_scatter")

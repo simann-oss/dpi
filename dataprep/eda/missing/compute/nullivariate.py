@@ -18,6 +18,42 @@ from ...staged import staged
 from ...utils import cut_long_name
 
 
+def _as_scalar(value: Any) -> Any:
+    """Convert computed scalar-like Dask/numpy values to plain Python scalars."""
+    if isinstance(value, dict):
+        if len(value) == 0:
+            return 0
+        if len(value) == 1:
+            return _as_scalar(next(iter(value.values())))
+        return sum(_as_scalar(v) for v in value.values())
+
+    if isinstance(value, (list, tuple)):
+        if len(value) == 0:
+            return 0
+        if len(value) == 1:
+            return _as_scalar(value[0])
+
+    try:
+        arr = np.asarray(value)
+        if arr.shape == ():
+            return arr.item()
+        if arr.size == 1:
+            return arr.reshape(-1)[0].item()
+    except Exception:
+        pass
+
+    return value
+
+
+def _as_array(value: Any) -> np.ndarray:
+    """Convert computed array-like values to NumPy arrays."""
+    if isinstance(value, pd.Series):
+        return value.to_numpy()
+    if isinstance(value, pd.DataFrame):
+        return value.to_numpy()
+    return np.asarray(value)
+
+
 def _compute_missing_nullivariate(df: EDAFrame, cfg: Config) -> Generator[Any, Any, Intermediate]:
     """Calculate the data for visualizing the plot_missing(df).
     This contains the missing spectrum, missing bar chart and missing heatmap."""
@@ -67,13 +103,20 @@ def _compute_missing_nullivariate(df: EDAFrame, cfg: Config) -> Generator[Any, A
     ) = yield tasks
 
     if cfg.heatmap.enable:
-        sel = ~((null_perc == 0) | (null_perc == 1))
+        null_perc_array = _as_array(null_perc)
+        if null_perc_array.ndim == 0:
+            null_perc_array = np.full(ncols, float(null_perc_array))
+        sel = ~((null_perc_array == 0) | (null_perc_array == 1))
+
         if heatmap is None:
             heatmap_array = np.empty((ncols, ncols))
         else:
             heatmap_array = np.asarray(heatmap)
 
         if heatmap_array.ndim == 0:
+            heatmap_array = np.empty((ncols, ncols))
+
+        if heatmap_array.shape != (ncols, ncols):
             heatmap_array = np.empty((ncols, ncols))
 
         heatmap = pd.DataFrame(
@@ -83,6 +126,13 @@ def _compute_missing_nullivariate(df: EDAFrame, cfg: Config) -> Generator[Any, A
         )
 
     if cfg.stats.enable:
+        cnt = _as_scalar(cnt)
+        col_cnt = _as_scalar(col_cnt)
+        row_cnt = _as_scalar(row_cnt)
+        miss_perc = _as_scalar(miss_perc)
+        avg_row = _as_scalar(avg_row)
+        avg_col = _as_scalar(avg_col)
+
         missing_stat = {
             "Missing Cells": cnt,
             "Missing Cells (%)": str(round(miss_perc * 100, 1)) + "%",
@@ -93,6 +143,17 @@ def _compute_missing_nullivariate(df: EDAFrame, cfg: Config) -> Generator[Any, A
         }
 
     if cfg.insight.enable:
+        most_col = (
+            _as_scalar(most_col[0]),
+            _as_scalar(most_col[1]),
+            _as_array(most_col[2]).astype(int),
+        )
+        most_row = (
+            _as_scalar(most_row[0]),
+            _as_scalar(most_row[1]),
+            _as_array(most_row[2]).astype(int),
+        )
+
         suffix_col = "" if most_col[0] <= most_show else ", ..."
         suffix_row = "" if most_row[0] <= most_show else ", ..."
 
@@ -130,7 +191,12 @@ def _compute_missing_nullivariate(df: EDAFrame, cfg: Config) -> Generator[Any, A
 
     data_total_missing = {}
     if cfg.spectrum.enable:
-        data_total_missing = {col: null_perc[i] for i, col in enumerate(df.columns)}
+        null_perc_array = _as_array(null_perc)
+        if null_perc_array.ndim == 0:
+            null_perc_array = np.full(ncols, float(null_perc_array))
+        data_total_missing = {
+            col: _as_scalar(null_perc_array[i]) for i, col in enumerate(df.columns)
+        }
 
     return Intermediate(
         data_total_missing=data_total_missing,

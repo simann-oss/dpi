@@ -6,6 +6,7 @@ from typing import Any, List, Optional, Sequence, Tuple, Union, cast, Dict
 from collections import Counter
 import warnings
 
+import dask
 import dask.array as da
 import dask.dataframe as dd
 import numpy as np
@@ -99,9 +100,11 @@ class EDAFrame:
             if repartition:
                 df_size = df.memory_usage(deep=True).sum()
                 npartitions = max(1, ceil(df_size / 128 / 1024 / 1024))
-                ddf = dd.from_pandas(df, npartitions=npartitions)
+                with dask.config.set({"dataframe.convert-string": False}):
+                    ddf = dd.from_pandas(df, npartitions=npartitions)
             else:
-                ddf = dd.from_pandas(df, npartitions=1)
+                with dask.config.set({"dataframe.convert-string": False}):
+                    ddf = dd.from_pandas(df, npartitions=1)
         else:
             raise ValueError(f"{type(df)} not supported")
 
