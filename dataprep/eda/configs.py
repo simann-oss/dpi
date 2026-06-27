@@ -20,7 +20,7 @@ the global parameter will be overwrote by local parameters for specific plots.
 from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Tuple, Union
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 from ..utils import is_notebook
 
 
@@ -664,11 +664,7 @@ class Scatter(BaseModel):
     # used internally for param checking. Seems
     # internal param will be treat as class attr. in pydantic,
     # hence we need to init. it in __init__.
-    _user_input_params: Dict[str, Any]
-
-    def __init__(self) -> None:
-        super().__init__()
-        object.__setattr__(self, "_user_input_params", {})
+    _user_input_params: Dict[str, Any] = PrivateAttr(default_factory=dict)
 
     def how_to_guide(self, height: int, width: int) -> List[Tuple[str, str]]:
         """
@@ -1197,7 +1193,7 @@ class Config(BaseModel):
 
     def _set_enable_for_plots(self, display: List[str]) -> None:
         """set the enable for all plots from display, used for 'from_dict' constructor"""
-        all_plot_names = vars(self).keys()
+        all_plot_names = self.model_fields.keys()
         try:
             # set all plots not in display list to enable=False except for Plot and Diff class
             valid_display = [DISPLAY_MAP[disp] for disp in display]
@@ -1214,7 +1210,7 @@ class Config(BaseModel):
     ) -> None:
         """set the parameter for a given plot, used when
         set global and local parameters for each plot"""
-        if plot_name not in vars(self).keys():
+        if not hasattr(self, plot_name):
             raise AttributeError(f"plot {plot_name} does not exist")
         plot = getattr(self, plot_name)
         if hasattr(plot, param):
@@ -1227,8 +1223,8 @@ class Config(BaseModel):
 
     def _set_global_param_for_plots(self, global_params: Dict[str, Any]) -> None:
         """set the global parameters for all plots, used for 'from_dict' constructor"""
-        all_plot_names = vars(self).keys()
-        valid_global_params = vars(self.plot).keys()
+        all_plot_names = self.model_fields.keys()
+        valid_global_params = self.plot.model_fields.keys()
         for param, val in global_params.items():
             # set the parameter to the specified value for each plot that
             # has this parameter
@@ -1254,7 +1250,7 @@ class Config(BaseModel):
         The '_check_and_correct_param' is used to check and correct parameter and handle the case
         when multiple parameters are not allowed set at the same time. E.g., the sample size and
         sample rate in scatter plot."""
-        all_plot_names = vars(self).keys()
+        all_plot_names = self.model_fields.keys()
         for plot_name in all_plot_names:
             plot = getattr(self, plot_name)
             if hasattr(plot, "_check_and_correct_param"):
