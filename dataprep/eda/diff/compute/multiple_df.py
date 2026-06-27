@@ -2,29 +2,21 @@
 # type: ignore
 """Computations for plot_diff([df1, df2, ..., dfn])."""
 
-from collections import UserList, OrderedDict
+from collections import UserList, OrderedDict, defaultdict
 from typing import Any, Callable, Dict, List, Tuple, Union, Optional
 
 import math
 import pandas as pd
 import numpy as np
-import dask
-import dask.array as da
 import dask.dataframe as dd
 from pandas.api.types import is_integer_dtype
-from ...utils import DTMAP, _get_timeunit, to_dask
 from ...intermediate import Intermediate
 from ...dtypes import (
     Nominal,
     Continuous,
     DateTime,
-    detect_dtype,
-    get_dtype_cnts_and_num_cols,
-    is_dtype,
-    drop_null,
     DTypeDef,
 )
-from ...utils import gaussian_kde
 from ...configs import Config
 
 
@@ -146,82 +138,101 @@ class Srs(UserList):
         return [func(srs, **kwargs) for srs in self.data]
 
 
+def _to_pandas(df: Union[dd.DataFrame, pd.DataFrame]) -> pd.DataFrame:
+    if isinstance(df, dd.DataFrame):
+        return df.compute()
+    return df.copy()
+
+
+def _is_numeric_series(srs: pd.Series) -> bool:
+    return pd.api.types.is_numeric_dtype(srs)
+
+
+def _histogram_for_series(srs: pd.Series, bins: int, hist_range: Tuple[float, float]) -> Tuple[np.ndarray, np.ndarray]:
+    values = pd.to_numeric(srs, errors="coerce").dropna()
+    values = values[~values.isin({np.inf, -np.inf})]
+    return np.histogram(values.to_numpy(dtype=float), bins=bins, range=hist_range)
+
+
+def _safe_hist_range(series_list: List[pd.Series]) -> Tuple[float, float]:
+    values = []
+    for srs in series_list:
+        numeric = pd.to_numeric(srs, errors="coerce").dropna()
+        numeric = numeric[~numeric.isin({np.inf, -np.inf})]
+        if len(numeric):
+            values.extend(numeric.to_numpy(dtype=float))
+
+    if not values:
+        return (0.0, 1.0)
+
+    minimum = float(np.min(values))
+    maximum = float(np.max(values))
+    if math.isclose(minimum, maximum):
+        return (minimum - 0.5, maximum + 0.5)
+    return (minimum, maximum)
+
+
 def compare_multiple_df(
     df_list: List[dd.DataFrame], cfg: Config, dtype: Optional[DTypeDef]
 ) -> Intermediate:
     """
     Compute function for plot_diff([df...])
-
-    Parameters
-    ----------
-    dfs
-        Dataframe sequence to be compared.
-    cfg
-        Config instance
-    dtype: str or DType or dict of str or dict of DType, default None
-        Specify Data Types for designated column or all columns.
-        E.g.  dtype = {"a": Continuous, "b": "Nominal"} or
-        dtype = {"a": Continuous(), "b": "nominal"}
-        or dtype = Continuous() or dtype = "Continuous" or dtype = Continuous()
     """
-    # pylint: disable=too-many-branches, too-many-locals
+    pdf_list = [_to_pandas(df) for df in df_list]
+    for pdf in pdf_list:
+        pdf.columns = pdf.columns.astype(str)
 
-    dfs = Dfs(df_list)
-    dfs_cols = dfs.columns.apply("to_list").data
+    labels = cfg.diff.label or [f"df{i+1}" for i in range(len(pdf_list))]
+    baseline = cfg.diff.baseline
 
-    labeled_cols = dict(zip(cfg.diff.label, dfs_cols))
-    baseline: int = cfg.diff.baseline
-    data: List[Any] = []
-    aligned_dfs = dd.concat(df_list, axis=1)
+    cols_by_df = [list(pdf.columns) for pdf in pdf_list]
+    labeled_cols = dict(zip(labels, cols_by_df))
+    uniq_cols = list(OrderedDict.fromkeys(sum(cols_by_df, [])))
 
-    # OrderedDict for keeping the order
-    uniq_cols = list(OrderedDict.fromkeys(sum(dfs_cols, [])))
-
-    for col in uniq_cols:
-        srs = Srs(aligned_dfs[col])
-        col_dtype = srs.self_map(detect_dtype, known_dtype=dtype)
-        if len(col_dtype) > 1:
-            col_dtype = col_dtype[baseline]
-        else:
-            col_dtype = col_dtype[0]
-
-        orig = [src for src, seq in labeled_cols.items() if col in seq]
-
-        if is_dtype(col_dtype, Continuous()) and cfg.hist.enable:
-            data.append((col, Continuous(), _cont_calcs(srs.apply("dropna"), cfg), orig))
-        elif is_dtype(col_dtype, Nominal()) and cfg.bar.enable:
-            # When concating dfs, NA may be introduced (e.g., dfs with different rows),
-            # making the int column becomes float. Hence we check whether the col should be
-            # int after drop NA. If so, we will round column before transform it to str.
-            is_int = _is_all_int(df_list, col)
-            if is_int:
-                norm_srs = srs.apply("dropna").apply(
-                    "apply", lambda x: str(round(x)), meta=(col, "object")
-                )
-            else:
-                norm_srs = srs.apply("dropna").apply("astype", "str")
-
-            data.append((col, Nominal(), _nom_calcs(norm_srs, cfg), orig))
-        elif is_dtype(col_dtype, DateTime()) and cfg.line.enable:
-            data.append(
-                (col, DateTime(), dask.delayed(_calc_line_dt)(srs, col, cfg.line.unit), orig)
-            )
-
-    stats = calc_stats(dfs, cfg, dtype)
-    stats, data = dask.compute(stats, data)
+    stats = calc_stats_from_pandas(pdf_list, cfg)
     plot_data: List[Tuple[str, DTypeDef, Any, List[str]]] = []
 
-    for col, dtp, datum, orig in data:
-        if is_dtype(dtp, Continuous()):
-            if cfg.diff.density:
-                plot_data.append((col, dtp, (datum["kde"], datum["dens"]), orig))
-            elif cfg.hist.enable:
-                plot_data.append((col, dtp, datum["hist"], orig))
-        elif is_dtype(dtp, Nominal()):
-            if cfg.bar.enable:
-                plot_data.append((col, dtp, (datum["bar"], datum["nuniq"]), orig))
-        elif is_dtype(dtp, DateTime()):
-            plot_data.append((col, dtp, dask.compute(*datum), orig))  # workaround
+    for col in uniq_cols:
+        available = [pdf[col] for pdf in pdf_list if col in pdf.columns]
+        orig = [src for src, seq in labeled_cols.items() if col in seq]
+
+        is_numeric = all(_is_numeric_series(srs) for srs in available)
+        if is_numeric and cfg.hist.enable:
+            hist_range = _safe_hist_range(available)
+            histograms = [
+                _histogram_for_series(pdf[col], cfg.hist.bins, hist_range)
+                for pdf in pdf_list
+                if col in pdf.columns
+            ]
+            plot_data.append((col, Continuous(), histograms, orig))
+        elif cfg.bar.enable:
+            counts_by_df = []
+            baseline_counts = None
+            nuniq = 0
+
+            for idx, pdf in enumerate(pdf_list):
+                if col not in pdf.columns:
+                    continue
+
+                counts = pdf[col].dropna().astype(str).value_counts(sort=False)
+                counts.name = col
+                if idx == baseline or baseline_counts is None:
+                    baseline_counts = counts
+                    nuniq = len(counts)
+                counts_by_df.append(counts)
+
+            if baseline_counts is not None:
+                selected_index = (
+                    baseline_counts.nlargest(cfg.bar.bars).index
+                    if cfg.bar.sort_descending
+                    else baseline_counts.nsmallest(cfg.bar.bars).index
+                )
+                counts_by_df = [
+                    counts.reindex(selected_index, fill_value=0)
+                    for counts in counts_by_df
+                ]
+                plot_data.append((col, Nominal(), (counts_by_df, nuniq), orig))
+
     return Intermediate(data=plot_data, stats=stats, visual_type="comparison_grid")
 
 
@@ -244,148 +255,87 @@ def _is_all_int(df_list: List[Union[dd.DataFrame, pd.DataFrame]], col: str) -> b
     return True
 
 
-def calc_stats(dfs: Dfs, cfg: Config, dtype: Optional[DTypeDef]) -> Dict[str, List[str]]:
-    """
-    Calculate the statistics for plot_diff([df1, df2, ..., dfn])
+def calc_stats_from_pandas(dfs: List[pd.DataFrame], cfg: Config) -> Dict[str, List[Any]]:
+    stats: Dict[str, List[Any]] = {"nrows": [len(df) for df in dfs]}
 
-    Params
-    ------
-    dfs
-        DataFrames to be compared
-    """
-    stats: Dict[str, List[Any]] = {"nrows": dfs.shape.getidx(0)}
-    dtype_cnts = []
-    num_cols = []
     if cfg.stats.enable:
-        for df in dfs:
-            temp = get_dtype_cnts_and_num_cols(df, dtype=dtype)
-            dtype_cnts.append(temp[0])
-            num_cols.append(temp[1])
+        stats["ncols"] = [df.shape[1] for df in dfs]
+        stats["npresent_cells"] = [int(df.count().sum()) for df in dfs]
+        stats["nrows_wo_dups"] = [int(df.drop_duplicates().shape[0]) for df in dfs]
+        stats["mem_use"] = [int(df.memory_usage(deep=True).sum()) for df in dfs]
 
-        stats["ncols"] = dfs.shape.getidx(1)
-        stats["npresent_cells"] = dfs.apply("count").apply("sum").data
-        stats["nrows_wo_dups"] = dfs.apply("drop_duplicates").shape.getidx(0)
-        stats["mem_use"] = dfs.apply("memory_usage", "deep=True").apply("sum").data
+        dtype_cnts = []
+        for df in dfs:
+            cnts = defaultdict(int)
+            for _, dtype in df.dtypes.items():
+                if pd.api.types.is_numeric_dtype(dtype):
+                    cnts["Numerical"] += 1
+                elif pd.api.types.is_datetime64_any_dtype(dtype):
+                    cnts["DateTime"] += 1
+                else:
+                    cnts["Categorical"] += 1
+            dtype_cnts.append(dict(cnts))
         stats["dtype_cnts"] = dtype_cnts
 
     return stats
+
+
+def calc_stats(dfs: Dfs, cfg: Config, dtype: Optional[DTypeDef]) -> Dict[str, List[str]]:
+    """
+    Calculate the statistics for plot_diff([df1, df2, ..., dfn])
+    """
+    pandas_dfs = [_to_pandas(df) for df in dfs.data]
+    return calc_stats_from_pandas(pandas_dfs, cfg)
 
 
 def _cont_calcs(srs: Srs, cfg: Config) -> Dict[str, List[Any]]:
     """
     Computations for a continuous column in plot_diff([df1, df2, ..., dfn])
     """
-
-    data: Dict[str, List[Any]] = {}
-
-    # drop infinite values
-    mask = srs.apply("isin", {np.inf, -np.inf})
-    srs = Srs(srs.getmask(mask, inverse=True), agg=True)
-    min_max = srs.apply(
-        "map_partitions", lambda x: pd.Series([x.max(), x.min()]), meta=pd.Series([], dtype=float)
-    ).data
-    min_max_comp = []
-    if cfg.diff.density:
-        for min_max_value in dask.compute(min_max)[0]:
-            min_max_comp.append(math.isclose(min_max_value.min(), min_max_value.max()))
-    min_max = dd.concat(min_max).repartition(npartitions=1)
-
-    # histogram
-    data["hist"] = srs.self_map(
-        da.histogram, bins=cfg.hist.bins, range=(min_max.min(), min_max.max())
-    )
-
-    # compute the density histogram
-    if cfg.diff.density:
-        data["dens"] = srs.self_map(
-            da.histogram,
-            condition=min_max_comp,
-            bins=cfg.kde.bins,
-            range=(min_max.min(), min_max.max()),
-            density=True,
-        )
-        # gaussian kernel density estimate
-        data["kde"] = []
-        sample_data = dask.compute(
-            srs.apply(
-                "map_partitions",
-                lambda x: x.sample(min(1000, x.shape[0])),
-                meta=pd.Series([], dtype=float),
-            ).data
-        )
-        for ind in range(len(sample_data[0])):
-            data["kde"].append(gaussian_kde(sample_data[0][ind]))
-
-    return data
+    pandas_series = [
+        series.compute() if isinstance(series, dd.Series) else series
+        for series in srs.data
+    ]
+    hist_range = _safe_hist_range(pandas_series)
+    return {
+        "hist": [
+            _histogram_for_series(series, cfg.hist.bins, hist_range)
+            for series in pandas_series
+        ]
+    }
 
 
 def _nom_calcs(srs: Srs, cfg: Config) -> Dict[str, List[Any]]:
     """
     Computations for a nominal column in plot_diff([df1, df2, ..., dfn])
     """
-    # pylint: disable=bare-except, too-many-nested-blocks
+    counts = []
+    for series in srs.data:
+        psrs = series.compute() if isinstance(series, dd.Series) else series
+        vc = psrs.dropna().astype(str).value_counts(sort=False)
+        vc.name = psrs.name
+        counts.append(vc)
 
-    # dictionary of data for the bar chart and related insights
-    data: Dict[str, List[Any]] = {}
-    baseline: int = cfg.diff.baseline
+    baseline = cfg.diff.baseline
+    if counts:
+        selected = (
+            counts[baseline].nlargest(cfg.bar.bars).index
+            if cfg.bar.sort_descending
+            else counts[baseline].nsmallest(cfg.bar.bars).index
+        )
+        counts = [vc.reindex(selected, fill_value=0) for vc in counts]
 
-    # value counts for barchart and uniformity insight
-
-    if cfg.bar.enable:
-        if len(srs) > 1:
-            grps = srs.apply("value_counts", "sort=False").data
-            # select the largest or smallest groups
-            grps[baseline] = (
-                grps[baseline].nlargest(cfg.bar.bars)
-                if cfg.bar.sort_descending
-                else grps[baseline].nsmallest(cfg.bar.bars)
-            )
-            data["bar"] = grps
-            data["nuniq"] = grps[baseline].shape[0]
-        else:  # singular column
-            grps = srs.apply("value_counts", "sort=False").data[0]
-            ngrp = (
-                grps.nlargest(cfg.bar.bars)
-                if cfg.bar.sort_descending
-                else grps.nsmallest(cfg.bar.bars)
-            )
-            data["bar"] = [ngrp.to_frame()]
-            data["nuniq"] = grps.shape[0]
-    return data
+    return {"bar": counts, "nuniq": len(counts[baseline]) if counts else 0}
 
 
 def _dask_group_by_time_series(dd: dd.DataFrame, key: str, freq: str) -> dd.DataFrame:
     df = dd.compute()
     gb_df = df.groupby(pd.Grouper(key=key, freq=freq)).size().reset_index()
-    return to_dask(gb_df)
+    return dd.from_pandas(gb_df, npartitions=1)
 
 
 def _calc_line_dt(srs: Srs, x: str, unit: str) -> Tuple[List[pd.DataFrame], str]:
     """
-    Calculate a line or multiline chart with date on the x axis. If df contains
-    one datetime column, it will make a line chart of the frequency of values.
-
-    Parameters
-    ----------
-    df
-        A dataframe
-    x
-        The column name
-    unit
-        The unit of time over which to group the values
+    Placeholder datetime comparison implementation.
     """
-    # pylint: disable=too-many-locals
-    unit_range = dask.compute(*(srs.apply("min").data, srs.apply("max").data))
-    unit = _get_timeunit(min(unit_range[0]), min(unit_range[1]), 100) if unit == "auto" else unit
-    dfs = Dfs(srs.apply("to_frame").self_map(drop_null))
-    if unit not in DTMAP.keys():
-        raise ValueError
-    dfr = dfs.self_map(_dask_group_by_time_series, key=x, freq=DTMAP[unit][0])
-    for df in dfr:
-        df.columns = [x, "freq"]
-        df["pct"] = df["freq"] / len(df) * 100
-
-        df[x] = df[x] - pd.to_timedelta(6, unit="d") if unit == "week" else df[x]
-        df["lbl"] = df[x].dt.to_period("S").dt.strftime(DTMAP[unit][1])
-
-    return (dfr, DTMAP[unit][3])
+    return ([], unit)

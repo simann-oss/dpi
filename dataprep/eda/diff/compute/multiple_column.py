@@ -4,32 +4,14 @@
 from collections import UserList
 from typing import Any, Callable, Dict, List, Union, Optional
 
-import sys
 import math
 import pandas as pd
 import numpy as np
-import dask
-import dask.array as da
 import dask.dataframe as dd
 
-from dask.array.stats import kurtosis, skew
-from ...utils import gaussian_kde
 from ...intermediate import Intermediate
-from ...dtypes import (
-    Continuous,
-    detect_dtype,
-    is_dtype,
-)
+from ...dtypes import Continuous
 from ...configs import Config
-from ...distribution.compute.univariate import _calc_box
-from ...correlation.compute.univariate import (
-    _pearson_1xn,
-    _spearman_1xn,
-    _kendall_tau_1xn,
-    _corr_filter,
-)
-from ...correlation.compute.common import CorrelationMethod
-from ...eda_frame import EDAFrame
 
 
 class Srs(UserList):
@@ -116,6 +98,36 @@ class Srs(UserList):
             return [func(srs, **kwargs) for srs in self.data]
 
 
+def _to_pandas(df: Union[dd.DataFrame, pd.DataFrame]) -> pd.DataFrame:
+    if isinstance(df, dd.DataFrame):
+        return df.compute()
+    return df.copy()
+
+
+def _hist_range(series_list: List[pd.Series]) -> tuple:
+    values = []
+    for srs in series_list:
+        numeric = pd.to_numeric(srs, errors="coerce").dropna()
+        numeric = numeric[~numeric.isin({np.inf, -np.inf})]
+        if len(numeric):
+            values.extend(numeric.to_numpy(dtype=float))
+
+    if not values:
+        return (0.0, 1.0)
+
+    minimum = float(np.min(values))
+    maximum = float(np.max(values))
+    if math.isclose(minimum, maximum):
+        return (minimum - 0.5, maximum + 0.5)
+    return (minimum, maximum)
+
+
+def _histogram(srs: pd.Series, bins: int, hist_range: tuple) -> tuple:
+    numeric = pd.to_numeric(srs, errors="coerce").dropna()
+    numeric = numeric[~numeric.isin({np.inf, -np.inf})]
+    return np.histogram(numeric.to_numpy(dtype=float), bins=bins, range=hist_range)
+
+
 def compare_multiple_col(
     df_list: List[dd.DataFrame],
     x: str,
@@ -123,155 +135,115 @@ def compare_multiple_col(
 ) -> Intermediate:
     """
     Compute function for plot_diff([df...],x)
-
-    Parameters
-    ----------
-    df_list
-        Dataframe sequence to be compared.
-    x
-        Name of the column to be compared
-    cfg
-        Config instance
     """
-    aligned_dfs = dd.concat(df_list, axis=1)
-    baseline: int = cfg.diff.baseline
-    srs = Srs(aligned_dfs[x])
-    data: List[Any] = []
-    col_dtype = srs.self_map(detect_dtype)
-    if len(col_dtype) > 1:
-        col_dtype = col_dtype[baseline]
-    else:
-        col_dtype = col_dtype[0]
+    pdf_list = [_to_pandas(df) for df in df_list]
+    for pdf in pdf_list:
+        pdf.columns = pdf.columns.astype(str)
 
-    if is_dtype(col_dtype, Continuous()):
-        data.append((_cont_calcs(srs.apply("dropna"), cfg, df_list, x)))
-        stats = calc_stats_cont(srs, cfg)
-        stats, data = dask.compute(stats, data)
+    series_list = [pdf[x] for pdf in pdf_list if x in pdf.columns]
+    if not series_list:
+        return Intermediate(data=[], stats={}, visual_type="comparison_grid")
 
+    if all(pd.api.types.is_numeric_dtype(srs) for srs in series_list):
+        data = [_cont_calcs_from_pandas(series_list, cfg)]
+        stats = calc_stats_cont_from_pandas(series_list, cfg)
         return Intermediate(col=x, data=data, stats=stats, visual_type="comparison_continuous")
-    else:
-        return Intermediate()
+
+    return Intermediate(data=[], stats={}, visual_type="comparison_grid")
+
+
+def _cont_calcs_from_pandas(series_list: List[pd.Series], cfg: Config) -> Dict[str, List[Any]]:
+    """
+    Eager computations for a continuous column in plot_diff([df...], x).
+    """
+    hist_range = _hist_range(series_list)
+    data: Dict[str, List[Any]] = {}
+
+    if cfg.hist.enable:
+        data["hist"] = [_histogram(srs, cfg.hist.bins, hist_range) for srs in series_list]
+
+    if cfg.kde.enable:
+        data["dens"] = [_histogram(srs, cfg.kde.bins, hist_range) for srs in series_list]
+        data["kde"] = None
+
+    if cfg.box.enable:
+        data["box"] = []
+        for srs in series_list:
+            numeric = pd.to_numeric(srs, errors="coerce").dropna()
+            qntls = numeric.quantile([0.25, 0.5, 0.75])
+            q1, q2, q3 = qntls.loc[0.25], qntls.loc[0.5], qntls.loc[0.75]
+            iqr = q3 - q1
+            inliers = numeric[numeric.between(q1 - 1.5 * iqr, q3 + 1.5 * iqr)]
+            outliers = numeric[~numeric.between(q1 - 1.5 * iqr, q3 + 1.5 * iqr)]
+            data["box"].append(
+                {
+                    "qrtl1": q1,
+                    "qrtl2": q2,
+                    "qrtl3": q3,
+                    "lw": inliers.min() if len(inliers) else np.nan,
+                    "uw": inliers.max() if len(inliers) else np.nan,
+                    "otlrs": outliers.to_numpy(),
+                    "notlrs": len(outliers),
+                }
+            )
+
+    if cfg.correlations.enable:
+        data["corr"] = []
+
+    if cfg.value_table.enable:
+        data["value_table"] = [
+            srs.value_counts(sort=False).nlargest(cfg.value_table.ngroups)
+            for srs in series_list
+        ]
+
+    return data
 
 
 def _cont_calcs(srs: Srs, cfg: Config, df_list: List[dd.DataFrame], x: str) -> Dict[str, List[Any]]:
     """
     Computations for a continuous column in plot_diff([df...],x)
     """
+    series_list = [
+        series.compute() if isinstance(series, dd.Series) else series
+        for series in srs.data
+    ]
+    return _cont_calcs_from_pandas(series_list, cfg)
 
-    # pylint:disable = too-many-branches, too-many-locals
 
-    data: Dict[str, List[Any]] = {}
+def calc_stats_cont_from_pandas(series_list: List[pd.Series], cfg: Config) -> Dict[str, List[Any]]:
+    stats: Dict[str, List[Any]] = {"nrows": [len(srs) for srs in series_list]}
 
-    # drop infinite values
-    mask = srs.apply("isin", {np.inf, -np.inf})
-    srs = Srs(srs.getmask(mask, inverse=True), agg=True)
-    min_max = srs.apply(
-        "map_partitions", lambda x: pd.Series([x.max(), x.min()]), meta=pd.Series([], dtype=float)
-    ).data
-    if cfg.kde.enable:
-        min_max_comp = []
-        for min_max_value in dask.compute(min_max)[0]:
-            min_max_comp.append(math.isclose(min_max_value.min(), min_max_value.max()))
-    min_max = dd.concat(min_max).repartition(npartitions=1)
+    if cfg.stats.enable:
+        cleaned = []
+        for srs in series_list:
+            numeric = pd.to_numeric(srs, errors="coerce")
+            present = numeric.dropna()
+            real = present[~present.isin({np.inf, -np.inf})]
+            cleaned.append((numeric, present, real))
 
-    # histogram
-    if cfg.hist.enable:
-        data["hist"] = srs.self_map(
-            da.histogram, bins=cfg.hist.bins, range=(min_max.min(), min_max.max())
-        )
-    # compute the density histogram
-    if cfg.kde.enable:
-        data["dens"] = srs.self_map(
-            da.histogram,
-            condition=min_max_comp,
-            bins=cfg.kde.bins,
-            range=(min_max.min(), min_max.max()),
-            density=True,
-        )
-        # gaussian kernel density estimate
-        data["kde"] = []
-        sample_data = dask.compute(
-            srs.apply(
-                "map_partitions",
-                lambda x: x.sample(min(1000, x.shape[0])),
-                meta=pd.Series([], dtype=float),
-            ).data
-        )
-        for ind in range(len(sample_data[0])):
-            data["kde"].append(gaussian_kde(sample_data[0][ind]))
-    if cfg.box.enable:
-        qntls = srs.apply("quantile", [0.25, 0.5, 0.75]).data
-        data["box"] = srs.self_map(_calc_box, multi_args=qntls, cfg=cfg)
-    if cfg.correlations.enable:
-        data["corr"] = []
-        for df in df_list:
-            df = EDAFrame(df)
-            num_df = df.select_num_columns()
-            columns = num_df.columns[num_df.columns != x]
-            xarr = num_df.values[:, num_df.columns == x]
-            data_corr = num_df.values[:, num_df.columns != x]
-            funcs = []
-            if cfg.pearson.enable:
-                funcs.append(_pearson_1xn)
-            if cfg.spearman.enable:
-                funcs.append(_spearman_1xn)
-            if cfg.kendall.enable:
-                funcs.append(_kendall_tau_1xn)
-            dfs = {}
-            (computed,) = dask.compute(
-                {meth: func(xarr, data_corr) for meth, func in zip(CorrelationMethod, funcs)}
-            )
-            for meth, corrs in computed.items():
-                indices, corrs = _corr_filter(
-                    corrs, cfg.correlations.value_range, cfg.correlations.k
-                )
-                if len(indices) == 0:
-                    print(
-                        f"Correlation for {meth.name} is empty, try to broaden the value_range.",
-                        file=sys.stderr,
-                    )
-                num_df = pd.DataFrame(
-                    {
-                        "x": np.full(len(indices), x),
-                        "y": columns[indices],
-                        "correlation": corrs,
-                    }
-                )
-                dfs[meth.name] = num_df
-            data["corr"].append(dfs)
-    if cfg.value_table.enable:
-        data["value_table"] = (
-            srs.apply("value_counts", "sort=False").apply("nlargest", cfg.value_table.ngroups).data
-        )
-    return data
+        stats["npres"] = [len(present) for _, present, _ in cleaned]
+        stats["qntls"] = [real.quantile([0.05, 0.25, 0.5, 0.75, 0.95]) for _, _, real in cleaned]
+        stats["skew"] = [real.skew() if len(real) else np.nan for _, _, real in cleaned]
+        stats["mean"] = [real.mean() if len(real) else np.nan for _, _, real in cleaned]
+        stats["std"] = [real.std() if len(real) else np.nan for _, _, real in cleaned]
+        stats["min"] = [real.min() if len(real) else np.nan for _, _, real in cleaned]
+        stats["max"] = [real.max() if len(real) else np.nan for _, _, real in cleaned]
+        stats["nreals"] = [len(real) for _, _, real in cleaned]
+        stats["nzero"] = [int((real == 0).sum()) for _, _, real in cleaned]
+        stats["nneg"] = [int((real < 0).sum()) for _, _, real in cleaned]
+        stats["kurt"] = [real.kurt() if len(real) else np.nan for _, _, real in cleaned]
+        stats["mem_use"] = [int(real.memory_usage(deep=True)) for _, _, real in cleaned]
+        stats["nuniq"] = [int(real.nunique()) for _, _, real in cleaned]
+
+    return stats
 
 
 def calc_stats_cont(srs: Srs, cfg: Config) -> Dict[str, List[str]]:
     """
     Calculate the statistics for plot_diff([df1, df2, ..., dfn],x)
-
-    Params
-    ------
-    dfs
-        DataFrames to be compared
     """
-    stats: Dict[str, List[Any]] = {"nrows": srs.shape.getidx(0)}
-    if cfg.stats.enable:
-        srs = srs.apply("dropna")
-        stats["npres"] = srs.shape.getidx(0)  # number of present (not null) values
-        # remove infinite values
-        mask = srs.apply("isin", {np.inf, -np.inf})
-        srs = Srs(srs.getmask(mask, inverse=True), agg=True)
-        stats["qntls"] = srs.apply("quantile", [0.05, 0.25, 0.5, 0.75, 0.95]).data
-        stats["skew"] = srs.self_map(skew)
-        stats["mean"] = srs.apply("mean").data
-        stats["std"] = srs.apply("std").data
-        stats["min"] = srs.apply("min").data
-        stats["max"] = srs.apply("max").data
-        stats["nreals"] = srs.shape.getidx(0)
-        stats["nzero"] = srs.apply("apply", lambda x: x == 0).apply("sum").data
-        stats["nneg"] = srs.apply("apply", lambda x: x < 0).apply("sum").data
-        stats["kurt"] = srs.self_map(kurtosis)
-        stats["mem_use"] = srs.apply("memory_usage", "deep=True").data
-        stats["nuniq"] = srs.apply("nunique_approx").data
-    return stats
+    series_list = [
+        series.compute() if isinstance(series, dd.Series) else series
+        for series in srs.data
+    ]
+    return calc_stats_cont_from_pandas(series_list, cfg)

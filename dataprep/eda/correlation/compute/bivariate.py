@@ -8,6 +8,7 @@ import dask
 import dask.array as da
 import dask.dataframe as dd
 import numpy as np
+import pandas as pd
 
 from ...eda_frame import EDAFrame
 from ...configs import Config
@@ -34,6 +35,9 @@ def _calc_bivariate(
     coeffs, df_smp, influences = scatter_with_regression(num_df, cfg, k=k)
 
     coeffs, df_smp, influences = dask.compute(coeffs, df_smp, influences)
+
+    if not isinstance(df_smp, pd.DataFrame):
+        df_smp = pd.DataFrame(np.asarray(df_smp), columns=[x, y][: np.asarray(df_smp).ndim])
 
     result = {"coeffs": coeffs, "data": df_smp}
 

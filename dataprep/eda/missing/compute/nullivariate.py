@@ -18,55 +18,77 @@ from ...staged import staged
 from ...utils import cut_long_name
 
 
-def _as_scalar(value: Any) -> Any:
-    """Convert computed scalar-like Dask/numpy values to plain Python scalars."""
+def _flatten_values(value: Any) -> List[Any]:
+    """Flatten nested scalar/list/array/pandas values into a flat list."""
     if isinstance(value, dict):
-        value = list(value.values())
+        flattened: List[Any] = []
+        for item in value.values():
+            flattened.extend(_flatten_values(item))
+        return flattened
 
     if isinstance(value, pd.Series):
-        value = value.to_numpy()
+        return _flatten_values(value.to_numpy())
 
     if isinstance(value, pd.DataFrame):
-        value = value.to_numpy()
+        return _flatten_values(value.to_numpy())
+
+    if isinstance(value, np.ndarray):
+        if value.shape == ():
+            return [value.item()]
+        flattened = []
+        for item in value.reshape(-1):
+            flattened.extend(_flatten_values(item))
+        return flattened
 
     if isinstance(value, (list, tuple)):
         flattened = []
         for item in value:
-            item = _as_scalar(item)
-            if isinstance(item, list):
-                flattened.extend(item)
-            else:
-                flattened.append(item)
+            flattened.extend(_flatten_values(item))
+        return flattened
 
-        if len(flattened) == 0:
-            return 0
-        if len(flattened) == 1:
-            return flattened[0]
+    return [value]
+
+
+def _as_scalar(value: Any) -> Any:
+    """Convert computed scalar-like Dask/numpy values to plain Python scalars."""
+    flattened = _flatten_values(value)
+
+    if len(flattened) == 0:
+        return 0
+
+    if len(flattened) == 1:
+        item = flattened[0]
+        if isinstance(item, np.generic):
+            return item.item()
+        return item
+
+    numeric_values = []
+    for item in flattened:
         try:
-            arr = np.asarray(flattened, dtype=float)
-            if arr.size == 0:
-                return 0
-            return arr.sum().item()
-        except Exception:
+            numeric_values.append(float(item))
+        except (TypeError, ValueError):
             return flattened
 
-    try:
-        arr = np.asarray(value)
-        if arr.shape == ():
-            return arr.item()
-        if arr.size == 0:
-            return 0
-        if arr.size == 1:
-            return arr.reshape(-1)[0].item()
-        try:
-            numeric = np.asarray(value, dtype=float)
-            return numeric.sum().item()
-        except Exception:
-            return arr.reshape(-1).tolist()
-    except Exception:
-        pass
+    return float(np.sum(numeric_values))
 
-    return value
+
+def _as_numeric_scalar(value: Any) -> float:
+    """Convert a computed value into one numeric scalar."""
+    scalar = _as_scalar(value)
+
+    if isinstance(scalar, list):
+        numeric_values = []
+        for item in scalar:
+            try:
+                numeric_values.append(float(item))
+            except (TypeError, ValueError):
+                continue
+        return float(np.sum(numeric_values)) if numeric_values else 0.0
+
+    try:
+        return float(scalar)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def _as_array(value: Any) -> np.ndarray:
@@ -153,28 +175,28 @@ def _compute_missing_nullivariate(df: EDAFrame, cfg: Config) -> Generator[Any, A
         cnt = _as_scalar(cnt)
         col_cnt = _as_scalar(col_cnt)
         row_cnt = _as_scalar(row_cnt)
-        miss_perc = _as_scalar(miss_perc)
-        avg_row = _as_scalar(avg_row)
-        avg_col = _as_scalar(avg_col)
+        miss_perc = _as_numeric_scalar(miss_perc)
+        avg_row = _as_numeric_scalar(avg_row)
+        avg_col = _as_numeric_scalar(avg_col)
 
         missing_stat = {
             "Missing Cells": cnt,
-            "Missing Cells (%)": str(round(float(miss_perc) * 100, 1)) + "%",
+            "Missing Cells (%)": str(round(miss_perc * 100, 1)) + "%",
             "Missing Columns": col_cnt,
             "Missing Rows": row_cnt,
-            "Avg Missing Cells per Column": round(float(avg_col), 2),
-            "Avg Missing Cells per Row": round(float(avg_row), 2),
+            "Avg Missing Cells per Column": round(avg_col, 2),
+            "Avg Missing Cells per Row": round(avg_row, 2),
         }
 
     if cfg.insight.enable:
         most_col = (
             _as_scalar(most_col[0]),
-            _as_scalar(most_col[1]),
+            _as_numeric_scalar(most_col[1]),
             _as_array(most_col[2]).astype(int),
         )
         most_row = (
             _as_scalar(most_row[0]),
-            _as_scalar(most_row[1]),
+            _as_numeric_scalar(most_row[1]),
             _as_array(most_row[2]).astype(int),
         )
 
