@@ -40,8 +40,9 @@ def to_dask(df: Union[pd.DataFrame, dd.DataFrame]) -> dd.DataFrame:
         df = df.to_frame()
 
     df_size = df.memory_usage(deep=True).sum()
-    npartitions = ceil(df_size / 128 / 1024 / 1024)  # 128 MB partition size
-    return dd.from_pandas(df, npartitions=npartitions)
+    npartitions = max(1, ceil(df_size / 128 / 1024 / 1024))  # 128 MB partition size
+    with dask.config.set({"dataframe.convert-string": False}):
+        return dd.from_pandas(df, npartitions=npartitions)
 
 
 def preprocess_dataframe(
@@ -74,19 +75,15 @@ def preprocess_dataframe(
     if used_columns is None:
         df = org_df.copy()
     else:
-        # Process the case when used_columns are string column name,
-        # but org_df column name is object.
         used_columns_set = set(used_columns)
-        used_cols_obj = set()
+        used_cols_obj = []
         for col in org_df.columns:
             if str(col) in used_columns_set or col in used_columns_set:
-                used_cols_obj.add(col)
+                used_cols_obj.append(col)
         df = org_df[used_cols_obj]
 
     columns = list(df.columns)
 
-    # Resolve duplicate names in columns.
-    # Duplicate names will be renamed as col_{id}.
     column_count = Counter(columns)
     current_id: Dict[Any, int] = {}
     for i, col in enumerate(columns):
@@ -101,13 +98,6 @@ def preprocess_dataframe(
     df = df.reset_index(drop=True)
     df = to_dask(df)
 
-    # Since an object column could contains multiple types
-    # in different cells. transform non-na values in object column to string.
-
-    # Function `_notna2str` transforms an obj to str if it is not NA.
-    # The check for NA is similar to pd.isna, but will treat a list obj as
-    # a scalar and return a single boolean, rather than a list of booleans.
-    # Otherwise when a cell is tuple or list it will throw an error.
     _notna2str = lambda obj: obj if libmissing.checknull(obj) else str(obj)
     for col in df.columns:
         col_dtype = detect_dtype(df[col], detect_small_distinct=detect_small_distinct)
@@ -120,7 +110,7 @@ def preprocess_dataframe(
 
 def sample_n(arr: np.ndarray, n: int) -> np.ndarray:  # pylint: disable=C0103
     """Sample n values uniformly from the range of the `arr`,
-    not from the distribution of `arr`'s elems."""
+    not from the distribution of `arr`' elems."""
 
     if len(arr) <= n:
         return arr
@@ -150,7 +140,6 @@ def cut_long_name(name: str, max_len: int = 18) -> str:
     """If the name is longer than `max_len`,
     cut it to `max_len` length and append "..."""
 
-    # Bug 136 Fixed
     name = str(name)
     cut_name = f"{name[:13]}...{name[len(name)-3:]}" if len(name) > max_len else name
     return cut_name
@@ -158,16 +147,17 @@ def cut_long_name(name: str, max_len: int = 18) -> str:
 
 def fuse_missing_perc(name: str, perc: float) -> str:
     """Append (x.y%) to the name if `perc` is not 0."""
+    try:
+        perc = float(perc)
+    except (TypeError, ValueError):
+        return name
+
     if perc == 0:
         return name
 
     return f"{name} ({perc:.1%})"
 
 
-# Dictionary for mapping the time unit to its formatting. Each entry is of the
-# form unit:(unit code for pd.Grouper freq parameter, pandas to_period strftime
-# formatting for line charts, pandas to_period strftime formatting for box plot,
-# label format).
 DTMAP = {
     "year": ("Y", "%Y", "%Y", "Year"),
     "quarter": ("Q", "Q%q %Y", "Q%q %Y", "Quarter"),
@@ -214,7 +204,7 @@ def _calc_box_stats(grp_srs: dd.Series, grp: str, dlyd: bool = False) -> pd.Data
     """
     stats: Dict[str, Any] = dict()
 
-    try:  # this is a bad fix for the problem of when there is no data passed to this function
+    try:
         if dlyd:
             qntls = np.round(grp_srs.quantile([0.25, 0.50, 0.75]), 3)
         else:
@@ -230,7 +220,7 @@ def _calc_box_stats(grp_srs: dd.Series, grp: str, dlyd: bool = False) -> pd.Data
         stats["lw"], stats["uw"] = dask.compute(stats["lw"], stats["uw"])
 
     otlrs = grp_srs[(grp_srs < stats["lw"]) | (grp_srs > stats["uw"])]
-    if len(otlrs) > 100:  # sample 100 outliers
+    if len(otlrs) > 100:
         otlrs = otlrs.sample(frac=100 / len(otlrs))
     stats["otlrs"] = list(otlrs) if dlyd else list(otlrs.compute())
 
@@ -241,8 +231,8 @@ def _calc_box_otlrs(df: dd.DataFrame) -> Tuple[List[str], List[float]]:
     """
     Calculate the outliers for a box plot
     """
-    outx: List[str] = []  # list for the outlier groups
-    outy: List[float] = []  # list for the outlier values
+    outx: List[str] = []
+    outy: List[float] = []
     for ind in df.index:
         otlrs = df.loc[ind]["otlrs"]
         outx = outx + [df.loc[ind]["grp"]] * len(otlrs)
@@ -263,57 +253,34 @@ def _calc_line_dt(
     Tuple[pd.DataFrame, str],
 ]:
     """
-    Calculate a line or multiline chart with date on the x axis. If df contains
-    one datetime column, it will make a line chart of the frequency of values. If
-    df contains a datetime and categorical column, it will compute the frequency
-    of each categorical value in each time group. If df contains a datetime and
-    numerical column, it will compute the aggregate of the numerical column grouped
-    by the time groups. If df contains a datetime, categorical, and numerical column,
-    it will compute the aggregate of the numerical column for values in the categorical
-    column grouped by time.
-    Parameters
-    ----------
-    df
-        A dataframe
-    unit
-        The unit of time over which to group the values
-    agg
-        Aggregate to use for the numerical column
-    ngroups
-        Number of groups for the categorical column
-    largest
-        Use the largest or smallest groups in the categorical column
+    Calculate a line or multiline chart with date on the x axis.
     """
-    # pylint: disable=too-many-locals
+    if isinstance(df, dd.DataFrame):
+        df = df.compute()
 
-    x = df.columns[0]  # time column
+    x = df.columns[0]
     unit = _get_timeunit(df[x].min(), df[x].max(), 100) if unit == "auto" else unit
     if unit not in DTMAP.keys():
         raise ValueError
-    grouper = pd.Grouper(key=x, freq=DTMAP[unit][0])  # for grouping the time values
+    grouper = pd.Grouper(key=x, freq=DTMAP[unit][0])
 
-    # multiline charts
     if ngroups and largest:
         hist_dict: Dict[str, Tuple[np.ndarray, np.ndarray, List[str]]] = dict()
         hist_lst: List[Tuple[np.ndarray, np.ndarray, List[str]]] = list()
-        agg = "freq" if agg is None else agg  # default agg if unspecified for notational concision
+        agg = "freq" if agg is None else agg
 
-        # categorical column for grouping over, each resulting group is a line in the chart
         grpby_col = df.columns[1] if len(df.columns) == 2 else df.columns[2]
         df, grp_cnt_stats, largest_grps = _calc_groups(df, grpby_col, ngroups, largest)
         groups = df.groupby([grpby_col])
 
         for grp in largest_grps:
             srs = groups.get_group(grp)
-            # calculate the frequencies or aggregate value in each time group
             if len(df.columns) == 3:
                 dfr = srs.groupby(grouper)[df.columns[1]].agg(agg).reset_index()
             else:
                 dfr = srs[x].to_frame().groupby(grouper).size().reset_index()
             dfr.columns = [x, agg]
-            # if grouping by week, make the label for the week the beginning Sunday
             dfr[x] = dfr[x] - pd.to_timedelta(6, unit="d") if unit == "week" else dfr[x]
-            # format the label
             dfr["lbl"] = dfr[x].dt.to_period("S").dt.strftime(DTMAP[unit][1])
             hist_lst.append((list(dfr[agg]), list(dfr[x]), list(dfr["lbl"])))
         hist_lst = dask.compute(*hist_lst)
@@ -321,13 +288,12 @@ def _calc_line_dt(
             hist_dict[elem[0]] = elem[1]
         return hist_dict, grp_cnt_stats, DTMAP[unit][3]
 
-    # single line charts
-    if agg is None:  # frequency of datetime column
+    if agg is None:
         miss_pct = round(df[x].isna().sum() / len(df) * 100, 1)
         dfr = drop_null(df).groupby(grouper).size().reset_index()
         dfr.columns = [x, "freq"]
         dfr["pct"] = dfr["freq"] / len(df) * 100
-    else:  # aggregate over a second column
+    else:
         dfr = df.groupby(grouper)[df.columns[1]].agg(agg).reset_index()
         dfr.columns = [x, agg]
     dfr[x] = dfr[x] - pd.to_timedelta(6, unit="d") if unit == "week" else dfr[x]
@@ -342,12 +308,6 @@ def _calc_running_total_dt(
 ) -> Union[Tuple[pd.DataFrame, str],]:
     """
     Calculate a running total line for a df two columns: a datetime column and numerical column.
-    Parameters
-    ----------
-    df
-        A dataframe
-    unit
-        The unit of time over which to group the values
     """
     res_df, time_prefix = _calc_line_dt(df, unit, agg="sum")
     res_df["sum"] = res_df["sum"].cumsum()
@@ -362,7 +322,6 @@ def _calc_groups(
     groups with the largest counts.
     """
 
-    # group count statistics to inform the user of the sampled output
     grp_cnt_stats: Dict[str, int] = dict()
 
     srs = df.groupby(x).size()
@@ -380,20 +339,20 @@ def _calc_groups(
     return df, grp_cnt_stats, largest_grps
 
 
-@dask.delayed(name="scipy-normaltest", pure=True, nout=2)  # pylint: disable=no-value-for-parameter
+@dask.delayed(name="scipy-normaltest", pure=True, nout=2)
 def normaltest(arr: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     """Delayed version of scipy normaltest. Due to the dask version will
     trigger a compute."""
     return cast(Tuple[np.ndarray, np.ndarray], normaltest_(arr))
 
 
-@dask.delayed(name="scipy-ks_2samp", pure=True, nout=2)  # pylint: disable=no-value-for-parameter
+@dask.delayed(name="scipy-ks_2samp", pure=True, nout=2)
 def ks_2samp(data1: np.ndarray, data2: np.ndarray) -> Tuple[float, float]:
     """Delayed version of scipy ks_2samp."""
     return cast(Tuple[float, float], ks_2samp_(data1, data2))
 
 
-@dask.delayed(  # pylint: disable=no-value-for-parameter
+@dask.delayed(
     name="scipy-gaussian_kde", pure=True, nout=2
 )
 def gaussian_kde(arr: np.ndarray) -> Tuple[float, float]:
@@ -401,7 +360,7 @@ def gaussian_kde(arr: np.ndarray) -> Tuple[float, float]:
     return cast(Tuple[np.ndarray, np.ndarray], gaussian_kde_(arr))
 
 
-@dask.delayed(name="scipy-skewtest", pure=True, nout=2)  # pylint: disable=no-value-for-parameter
+@dask.delayed(name="scipy-skewtest", pure=True, nout=2)
 def skewtest(arr: np.ndarray) -> Tuple[float, float]:
     """Delayed version of scipy skewtest."""
     return cast(Tuple[float, float], skewtest_(arr))
@@ -453,7 +412,7 @@ def _format_ticks(ticks: List[float]) -> List[str]:
     Format the tick values
     """
     formatted_ticks = []
-    for tick in ticks:  # format the tick values
+    for tick in ticks:
         before, after = f"{tick:e}".split("e")
         if float(after) > 1e15 or abs(tick) < 1e4:
             formatted_ticks.append(str(tick))
@@ -477,25 +436,18 @@ def _format_ticks(ticks: List[float]) -> List[str]:
 def _format_axis(fig: Figure, minv: int, maxv: int, axis: str) -> None:
     """
     Format the axis ticks
-    """  # pylint: disable=too-many-locals
+    """
 
-    # divisor for 5 ticks (5 results in ticks that are too close together)
     divisor = 4.5
-    # interval
     if np.isinf(minv) or np.isinf(maxv):
         gap = 1.0
     else:
         gap = (maxv - minv) / divisor
-    # get exponent from scientific notation
     _, after = f"{gap:.0e}".split("e")
-    # round to this amount
     round_to = -1 * int(after)
-    # round the first x tick
     minv = np.round(minv, round_to)
-    # round value between ticks
     gap = np.round(gap, round_to)
 
-    # make the tick values
     ticks = [float(minv)]
     if not np.isinf(maxv):
         while max(ticks) + gap < maxv:
@@ -510,7 +462,6 @@ def _format_axis(fig: Figure, minv: int, maxv: int, axis: str) -> None:
         fig.xaxis.major_label_overrides = dict(zip(ticks, formatted_ticks))
         fig.xaxis.major_label_text_font_size = "10pt"
         fig.xaxis.major_label_standoff = 7
-        # fig.xaxis.major_label_orientation = 0
         fig.xaxis.major_tick_line_color = None
     elif axis == "y":
         fig.ygrid.ticker = ticks

@@ -156,8 +156,8 @@ def detect_dtype(
     known_dtype: Optional[Union[Dict[str, Union[DType, str]], DType]], default None
         A dictionary or single DType given by users to specify the types for designated columns or
         all columns. E.g.  known_dtype = {"a": Continuous, "b": "Nominal"} or
-        known_dtype = {"a": Continuous(), "b": "nominal"} or
-        known_dtype = Continuous() or known_dtype = "Continuous" or known_dtype = Continuous()
+        known_dtype = {"a": Continuous(), "b": "nominal"} or known_dtype = Continuous()
+        or known_dtype = "Continuous" or known_dtype = Continuous()
     """
     if not known_dtype:
         return detect_without_known(col, head)
@@ -285,10 +285,19 @@ def is_geography(head: pd.Series) -> bool:
     """
     Given a column, return if its type is a geography type
     """
-    sample = head.dropna()
+    try:
+        sample = head.dropna().map(str)
+    except Exception:
+        return False
+
     if sample.shape[0] == 0:
         return False
-    geo_ratio: float = float(np.sum(validate_country(sample))) / sample.shape[0]
+
+    try:
+        geo_ratio: float = float(np.sum(validate_country(sample))) / sample.shape[0]
+    except Exception:
+        return False
+
     return geo_ratio > 0.8
 
 
@@ -296,10 +305,19 @@ def is_geopoint(head: pd.Series) -> bool:
     """
     Given a column, return if its type is a geopoint type
     """
-    lat_long = pd.Series(head.dropna(), dtype="string")
+    try:
+        lat_long = pd.Series(head.dropna().map(str), dtype="string")
+    except Exception:
+        return False
+
     if lat_long.shape[0] == 0:
         return False
-    lat_long_ratio: float = float(np.sum(validate_lat_long(lat_long))) / lat_long.shape[0]
+
+    try:
+        lat_long_ratio: float = float(np.sum(validate_lat_long(lat_long))) / lat_long.shape[0]
+    except Exception:
+        return False
+
     return lat_long_ratio > 0.8
 
 

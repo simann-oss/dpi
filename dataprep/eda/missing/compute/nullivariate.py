@@ -23,7 +23,7 @@ def _compute_missing_nullivariate(df: EDAFrame, cfg: Config) -> Generator[Any, A
     This contains the missing spectrum, missing bar chart and missing heatmap."""
     # pylint: disable=too-many-locals
 
-    most_show = 5  # the most number of column/row to show in "insight"
+    most_show = 5
 
     nullity = df.nulls
     null_cnts = nullity.sum(axis=0)
@@ -39,7 +39,6 @@ def _compute_missing_nullivariate(df: EDAFrame, cfg: Config) -> Generator[Any, A
         null_perc if cfg.spectrum.enable or cfg.heatmap.enable else None,
         missing_bars(null_cnts, df.columns.values, nrows) if cfg.bar.enable else None,
         missing_heatmap(df) if cfg.heatmap.enable else None,
-        # dendrogram cannot be computed for single column dataframe
         missing_dendrogram(df) if cfg.dendro.enable and ncols > 1 else None,
         nullity.sum() if cfg.stats.enable else None,
         missing_col_cnt(df) if cfg.stats.enable else None,
@@ -51,7 +50,6 @@ def _compute_missing_nullivariate(df: EDAFrame, cfg: Config) -> Generator[Any, A
         avg_col if cfg.stats.enable else None,
     )
 
-    ### Lazy Region End
     (
         spectrum,
         null_perc,
@@ -67,18 +65,22 @@ def _compute_missing_nullivariate(df: EDAFrame, cfg: Config) -> Generator[Any, A
         avg_row,
         avg_col,
     ) = yield tasks
-    ### Eager Region Begin
+
     if cfg.heatmap.enable:
         sel = ~((null_perc == 0) | (null_perc == 1))
-        if nrows != 1:
-            # heatmap is nan when dataframe has only one column so that generate error.
-            # To solve the problem, we create a 2d array here
-            heatmap = np.empty([ncols, ncols]) if not isinstance(heatmap, np.ndarray) else heatmap
-            heatmap = pd.DataFrame(
-                data=heatmap[:, sel][sel, :], columns=df.columns[sel], index=df.columns[sel]
-            )
+        if heatmap is None:
+            heatmap_array = np.empty((ncols, ncols))
         else:
-            heatmap = pd.DataFrame(data=heatmap, columns=df.columns[sel], index=df.columns[sel])
+            heatmap_array = np.asarray(heatmap)
+
+        if heatmap_array.ndim == 0:
+            heatmap_array = np.empty((ncols, ncols))
+
+        heatmap = pd.DataFrame(
+            data=heatmap_array[:, sel][sel, :],
+            columns=df.columns[sel],
+            index=df.columns[sel],
+        )
 
     if cfg.stats.enable:
         missing_stat = {
@@ -143,8 +145,7 @@ def _compute_missing_nullivariate(df: EDAFrame, cfg: Config) -> Generator[Any, A
     )
 
 
-# Not using decorator here because jupyter autoreload does not support it.
-compute_missing_nullivariate = staged(_compute_missing_nullivariate)  # pylint: disable=invalid-name
+compute_missing_nullivariate = staged(_compute_missing_nullivariate)
 
 
 def missing_perc_blockwise(bin_size: int) -> Callable[[np.ndarray], np.ndarray]:
@@ -157,7 +158,6 @@ def missing_perc_blockwise(bin_size: int) -> Callable[[np.ndarray], np.ndarray]:
         block1 = block[:sep].reshape((bin_size, nbins, *block.shape[1:]))
         ret = block1.sum(axis=0) / bin_size
 
-        # remaining data that cannot be fit into a single bin
         if block.shape[0] != sep:
             ret_remainder = block[sep:].sum(axis=0, keepdims=True) / (block.shape[0] - sep)
             ret = np.concatenate([ret, ret_remainder], axis=0)
@@ -169,7 +169,7 @@ def missing_perc_blockwise(bin_size: int) -> Callable[[np.ndarray], np.ndarray]:
 
 def missing_spectrum(
     df: EDAFrame, bins: int
-) -> Dict[str, da.Array]:  # pylint: disable=too-many-locals
+) -> Dict[str, da.Array]:
     """Calculate a missing spectrum for each column."""
 
     nrows, ncols = df.shape
@@ -180,13 +180,12 @@ def missing_spectrum(
         bin_size = nrows // num_bins
         chunk_size = min(
             1024 * 1024 * 128, nrows * ncols
-        )  # max 1024 x 1024 x 128 Bytes bool values
+        )
         nbins_per_chunk = max(chunk_size // (bin_size * data.shape[1]), 1)
         chunk_size = nbins_per_chunk * bin_size
         data = data.rechunk((chunk_size, None))
         sep = nrows // chunk_size * chunk_size
     else:
-        # avoid division or module by zero
         bin_size = 1
         nbins_per_chunk = 1
         chunk_size = 1
@@ -199,7 +198,6 @@ def missing_spectrum(
         dtype=float,
     )
 
-    # calculation for the last chunk
     if sep != nrows:
         spectrum_missing_percs_remain = data[sep:].map_blocks(
             missing_perc_blockwise(bin_size),
@@ -242,7 +240,6 @@ def missing_heatmap(df: EDAFrame) -> Optional[pd.DataFrame]:
 
 def missing_dendrogram(df: EDAFrame) -> Any:
     """Calculate a missing values dendrogram."""
-    # Link the hierarchical output matrix, figure out orientation, construct base dendrogram.
     linkage_matrix = delayed(hierarchy.linkage)(df.nulls.T, "average")
 
     dendrogram = delayed(hierarchy.dendrogram)(
@@ -275,22 +272,7 @@ def missing_row_cnt(df: EDAFrame) -> Any:
 
 
 def missing_most_col(df: EDAFrame) -> Tuple[int, float, List[Any]]:
-    """Find which column has the most number of missing values.
-
-    Parameters
-    ----------
-    df
-        the DataArray data_frame
-
-    Outputs
-    -------
-    cnt
-        the count of columns having the most missing values
-    rate
-        the highest rate of missing values in one column
-    rst
-        a list of column indices with highest missing rate
-    """
+    """Find which column has the most number of missing values."""
     nulls = df.nulls
     col_sum = nulls.sum(axis=0)
     maximum = col_sum.max()
@@ -302,22 +284,7 @@ def missing_most_col(df: EDAFrame) -> Tuple[int, float, List[Any]]:
 
 
 def missing_most_row(df: EDAFrame) -> Tuple[int, float, List[Any]]:
-    """Find which row has the most number of missing values.
-
-    Parameters
-    ----------
-    df
-        the DataArray data_frame
-
-    Outputs
-    -------
-    cnt
-        the count of rows having the most missing values
-    rate
-        the highest rate of missing values in one row
-    rst
-        a list of row indices with highest missing rate
-    """
+    """Find which row has the most number of missing values."""
     nulls = df.nulls
     row_sum = nulls.sum(axis=1)
     maximum = row_sum.max()
