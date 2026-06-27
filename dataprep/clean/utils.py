@@ -5,9 +5,12 @@ import json
 from math import ceil
 from typing import Any, Dict, Union
 
+import dask
 import dask.dataframe as dd
 import numpy as np
 import pandas as pd
+
+dask.config.set({"dataframe.convert-string": False})
 
 NULL_VALUES = {
     np.nan,
@@ -70,8 +73,9 @@ def to_dask(df: Union[pd.DataFrame, dd.DataFrame]) -> dd.DataFrame:
         return df
 
     df_size = df.memory_usage(deep=True).sum()
-    npartitions = ceil(df_size / 128 / 1024 / 1024)  # 128 MB partition size
-    return dd.from_pandas(df, npartitions=npartitions)
+    npartitions = max(1, ceil(df_size / 128 / 1024 / 1024))  # 128 MB partition size
+    with dask.config.set({"dataframe.convert-string": False}):
+        return dd.from_pandas(df, npartitions=npartitions)
 
 
 def create_report(type_cleaned: str, stats: Dict[str, int], nrows: int) -> None:

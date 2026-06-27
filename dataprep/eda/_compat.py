@@ -12,7 +12,7 @@ from __future__ import annotations
 import importlib
 import sys
 import types
-from typing import Any, Dict, Iterable, List, Union
+from typing import Any, Dict, Iterable, Union
 
 
 def install() -> None:
@@ -105,6 +105,13 @@ def _install_pandas_compat() -> None:
 
 def _install_dask_compat() -> None:
     """Provide small Dask compatibility shims for newer dataframe implementations."""
+    try:
+        import dask
+
+        dask.config.set({"dataframe.convert-string": False})
+    except ImportError:
+        return
+
     try:
         import dask.dataframe as dd
     except ImportError:
