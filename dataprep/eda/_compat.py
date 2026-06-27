@@ -150,6 +150,23 @@ def _install_pandas_compat() -> None:
         setattr(pd.Series, "append", _series_append)
 
 
+def _install_scalar_compat_method(scalar_cls: Any, name: str, func: Any) -> None:
+    """Patch a scalar class method if it is safe to do so."""
+    if scalar_cls is None or scalar_cls is object:
+        return
+
+    if not isinstance(scalar_cls, type):
+        return
+
+    if hasattr(scalar_cls, name):
+        return
+
+    try:
+        setattr(scalar_cls, name, func)
+    except TypeError:
+        return
+
+
 def _install_dask_compat() -> None:
     """Provide small Dask compatibility shims for newer dataframe implementations."""
     try:
@@ -189,31 +206,28 @@ def _install_dask_compat() -> None:
         setattr(da, "_dataprep_histogram_patched", True)
 
     core = getattr(dd, "core", None)
+    dd_scalar_cls = getattr(dd, "Scalar", None)
+
+    if core is not None and not hasattr(core, "Scalar") and isinstance(dd_scalar_cls, type):
+        try:
+            setattr(core, "Scalar", dd_scalar_cls)
+        except TypeError:
+            pass
+
     scalar_classes = {
-        getattr(dd, "Scalar", None),
+        dd_scalar_cls,
         getattr(core, "Scalar", None) if core is not None else None,
     }
 
+    def _unique(self: Any) -> Any:
+        return self
+
+    def _any(self: Any, *args: Any, **kwargs: Any) -> Any:
+        return self
+
     for scalar_cls in scalar_classes:
-        if scalar_cls is None:
-            continue
-
-        if not hasattr(scalar_cls, "unique"):
-
-            def _unique(self: Any) -> Any:
-                return self
-
-            setattr(scalar_cls, "unique", _unique)
-
-        if not hasattr(scalar_cls, "any"):
-
-            def _any(self: Any, *args: Any, **kwargs: Any) -> Any:
-                return self
-
-            setattr(scalar_cls, "any", _any)
-
-    if core is not None and not hasattr(core, "Scalar"):
-        setattr(core, "Scalar", object)
+        _install_scalar_compat_method(scalar_cls, "unique", _unique)
+        _install_scalar_compat_method(scalar_cls, "any", _any)
 
     series_cls = getattr(dd, "Series", None)
     if series_cls is not None and not hasattr(series_cls, "nunique_approx"):
