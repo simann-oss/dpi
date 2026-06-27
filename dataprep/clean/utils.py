@@ -12,6 +12,35 @@ import pandas as pd
 
 dask.config.set({"dataframe.convert-string": False})
 
+
+def _install_dask_scalar_compat() -> None:
+    """Install small compatibility shims for modern Dask scalar objects."""
+    scalar_classes = {
+        getattr(dd, "Scalar", None),
+        getattr(getattr(dd, "core", None), "Scalar", None),
+    }
+
+    for scalar_cls in scalar_classes:
+        if scalar_cls is None:
+            continue
+
+        if not hasattr(scalar_cls, "unique"):
+
+            def _unique(self: Any) -> Any:
+                return self
+
+            setattr(scalar_cls, "unique", _unique)
+
+        if not hasattr(scalar_cls, "any"):
+
+            def _any(self: Any, *args: Any, **kwargs: Any) -> Any:
+                return self
+
+            setattr(scalar_cls, "any", _any)
+
+
+_install_dask_scalar_compat()
+
 NULL_VALUES = {
     np.nan,
     float("NaN"),

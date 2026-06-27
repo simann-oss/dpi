@@ -12,7 +12,7 @@ from __future__ import annotations
 import importlib
 import sys
 import types
-from typing import Any, Dict, Iterable, Union
+from typing import Any, Dict, Iterable, Optional, Tuple, Union
 
 
 def install() -> None:
@@ -21,6 +21,32 @@ def install() -> None:
     _install_pandas_compat()
     _install_dask_compat()
     _install_bokeh_compat()
+
+
+def _coerce_lazy_scalar(value: Any) -> Any:
+    """Compute Dask scalar-like values when they are used by eager APIs."""
+    if hasattr(value, "compute"):
+        return value.compute()
+
+    return value
+
+
+def _coerce_histogram_range(range_value: Any) -> Any:
+    """Compute lazy histogram range bounds for NumPy/Dask histogram compatibility."""
+    if not isinstance(range_value, (tuple, list)) or len(range_value) != 2:
+        return range_value
+
+    left, right = range_value
+    if hasattr(left, "compute") or hasattr(right, "compute"):
+        try:
+            import dask
+
+            left, right = dask.compute(left, right)
+        except Exception:
+            left = _coerce_lazy_scalar(left)
+            right = _coerce_lazy_scalar(right)
+
+    return (left, right)
 
 
 def _install_numpy_compat() -> None:
@@ -42,6 +68,27 @@ def _install_numpy_compat() -> None:
     for name, value in aliases.items():
         if not hasattr(np, name):
             setattr(np, name, value)
+
+    if not getattr(np, "_dataprep_histogram_patched", False):
+        original_histogram = np.histogram
+
+        def _histogram_compat(
+            a: Any,
+            bins: Any = 10,
+            range: Optional[Tuple[Any, Any]] = None,
+            density: Optional[bool] = None,
+            weights: Any = None,
+        ) -> Any:
+            return original_histogram(
+                a,
+                bins=bins,
+                range=_coerce_histogram_range(range),
+                density=density,
+                weights=weights,
+            )
+
+        setattr(np, "histogram", _histogram_compat)
+        setattr(np, "_dataprep_histogram_patched", True)
 
 
 def _install_pandas_compat() -> None:
@@ -113,11 +160,58 @@ def _install_dask_compat() -> None:
         return
 
     try:
+        import dask.array as da
         import dask.dataframe as dd
     except ImportError:
         return
 
+    if not getattr(da, "_dataprep_histogram_patched", False):
+        original_da_histogram = da.histogram
+
+        def _da_histogram_compat(
+            a: Any,
+            bins: Any = None,
+            range: Optional[Tuple[Any, Any]] = None,
+            normed: bool = False,
+            weights: Any = None,
+            density: Optional[bool] = None,
+        ) -> Any:
+            return original_da_histogram(
+                a,
+                bins=bins,
+                range=_coerce_histogram_range(range),
+                normed=normed,
+                weights=weights,
+                density=density,
+            )
+
+        setattr(da, "histogram", _da_histogram_compat)
+        setattr(da, "_dataprep_histogram_patched", True)
+
     core = getattr(dd, "core", None)
+    scalar_classes = {
+        getattr(dd, "Scalar", None),
+        getattr(core, "Scalar", None) if core is not None else None,
+    }
+
+    for scalar_cls in scalar_classes:
+        if scalar_cls is None:
+            continue
+
+        if not hasattr(scalar_cls, "unique"):
+
+            def _unique(self: Any) -> Any:
+                return self
+
+            setattr(scalar_cls, "unique", _unique)
+
+        if not hasattr(scalar_cls, "any"):
+
+            def _any(self: Any, *args: Any, **kwargs: Any) -> Any:
+                return self
+
+            setattr(scalar_cls, "any", _any)
+
     if core is not None and not hasattr(core, "Scalar"):
         setattr(core, "Scalar", object)
 

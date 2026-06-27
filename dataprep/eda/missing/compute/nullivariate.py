@@ -21,24 +21,48 @@ from ...utils import cut_long_name
 def _as_scalar(value: Any) -> Any:
     """Convert computed scalar-like Dask/numpy values to plain Python scalars."""
     if isinstance(value, dict):
-        if len(value) == 0:
+        converted = [_as_scalar(v) for v in value.values()]
+        if len(converted) == 0:
+            return 0
+        if len(converted) == 1:
+            return converted[0]
+        if all(isinstance(v, (int, float, np.integer, np.floating)) for v in converted):
+            return sum(converted)
+        return converted
+
+    if isinstance(value, pd.Series):
+        if value.empty:
             return 0
         if len(value) == 1:
-            return _as_scalar(next(iter(value.values())))
-        return sum(_as_scalar(v) for v in value.values())
+            return _as_scalar(value.iloc[0])
+        if pd.api.types.is_numeric_dtype(value):
+            return _as_scalar(value.sum())
+        return value.tolist()
+
+    if isinstance(value, pd.DataFrame):
+        arr = value.to_numpy()
+        return _as_scalar(arr)
 
     if isinstance(value, (list, tuple)):
-        if len(value) == 0:
+        converted = [_as_scalar(v) for v in value]
+        if len(converted) == 0:
             return 0
-        if len(value) == 1:
-            return _as_scalar(value[0])
+        if len(converted) == 1:
+            return converted[0]
+        if all(isinstance(v, (int, float, np.integer, np.floating)) for v in converted):
+            return sum(converted)
+        return converted
 
     try:
         arr = np.asarray(value)
         if arr.shape == ():
             return arr.item()
+        if arr.size == 0:
+            return 0
         if arr.size == 1:
             return arr.reshape(-1)[0].item()
+        if np.issubdtype(arr.dtype, np.number):
+            return arr.sum().item()
     except Exception:
         pass
 
