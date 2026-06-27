@@ -62,7 +62,7 @@ dependencies = [
     "aiohttp>=3.9,<4.0",
     "ipywidgets>=8.1,<9.0",
     "jsonpath-ng>=1.6,<2.0",
-    "pydantic>=1.10,<2.0",
+    "pydantic>=2.0,<3.0",
     "tqdm>=4.66,<5.0",
     "sqlalchemy>=2.0.25,<3.0",
     # Dependencies for Clean
