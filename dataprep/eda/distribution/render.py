@@ -943,7 +943,7 @@ def scatter_viz(
         plot_width=plot_width,
         plot_height=plot_height,
     )
-    fig.circle(x, y, color=CATEGORY20[0], source=df)  # pylint: disable=too-many-function-args
+    fig.circle(x, y, size=4, color=CATEGORY20[0], source=df)  # pylint: disable=too-many-function-args
     tweak_figure(fig)
     fig.xaxis.axis_label = x
     fig.yaxis.axis_label = y
@@ -2491,7 +2491,7 @@ def render(itmdt: Intermediate, cfg: Config) -> Union[LayoutDOM, Dict[str, Any]]
     elif itmdt.visual_type == "dt_and_num_cols":
         visual_elem = render_dt_num(itmdt, cfg)
     elif itmdt.visual_type == "dt_and_cat_cols":
-        visual_elem = render_dt_cat(itmdt, cfg)
+        visual_elem = render_dt_cat(itmd, cfg)
     elif itmdt.visual_type == "dt_cat_num_cols":
         visual_elem = render_dt_num_cat(itmdt, cfg)
 
