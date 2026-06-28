@@ -1,3 +1,5 @@
+This is a fork of the original dataprep repo. dpi stands for dataprep improved.  It's simply upgraded to support newer versions of python.
+
 <div align="center"><img width="100%" src="https://github.com/sfu-db/dataprep/raw/develop/assets/logo.png"/></div>
 
 ---
