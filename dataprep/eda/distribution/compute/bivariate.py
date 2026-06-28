@@ -65,23 +65,7 @@ def compute_bivariate(
     cfg: Config,
     dtype: Optional[DTypeDef],
 ) -> Intermediate:
-    """Compute functions for plot(df, x, y).
-    Parameters
-    ----------
-    df
-        DataFrame from which visualizations are generated
-    x
-        A column name from the DataFrame
-    y
-        A column name from the DataFrame
-    cfg
-        Config instance
-    dtype: str or DType or dict of str or dict of DType, default None
-        Specify Data Types for designated column or all columns.
-        E.g.  dtype = {"a": Continuous, "b": "Nominal"} or
-        dtype = {"a": Continuous(), "b": "nominal"}
-        or dtype = Continuous() or dtype = "Continuous" or dtype = Continuous()
-    """
+    """Compute functions for plot(df, x, y)."""
     # pylint: disable=too-many-branches,too-many-statements,too-many-boolean-expressions
     # pylint: disable = too-many-return-statements
     # pylint: disable = too-many-locals
@@ -118,7 +102,6 @@ def compute_bivariate(
         x, y = (x, y) if isinstance(xtype, DateTime) else (y, x)
         tmp_df = frame.frame[[x, y]].dropna()
         dtnum: Dict[str, Any] = {}
-        # line chart
         if cfg.line.enable:
             dtnum["linedata_agg"] = dask.delayed(_calc_line_dt)(
                 tmp_df, cfg.line.unit, agg=cfg.line.agg
@@ -126,7 +109,6 @@ def compute_bivariate(
             dtnum["linedata_running_total"] = dask.delayed(_calc_running_total_dt)(
                 tmp_df, cfg.line.unit
             )
-        # box plot
         if cfg.box.enable:
             dtnum["boxdata"] = dask.delayed(_calc_box_dt)(tmp_df, cfg.box.unit)
 
@@ -146,7 +128,6 @@ def compute_bivariate(
             tmp_df[y] = tmp_df[y].astype(str)
         dtcat: List[Any] = []
         if cfg.line.enable:
-            # line chart
             dtcat.append(
                 dask.delayed(_calc_line_dt)(
                     tmp_df,
@@ -156,7 +137,6 @@ def compute_bivariate(
                 )
             )
         if cfg.stacked.enable:
-            # stacked bar chart
             dtcat.append(
                 dask.delayed(_calc_stacked_dt)(
                     tmp_df,
@@ -214,25 +194,22 @@ def compute_bivariate(
             visual_type="two_cat_cols",
         )
     elif isinstance(xtype, Continuous) and isinstance(ytype, Continuous):
-        # one partition required for apply(pd.cut) in _calc_box_cont
-        tmp_df = frame.frame[[x, y]].dropna().repartition(npartitions=1)
+        tmp_df = frame.frame[[x, y]].dropna()
 
         data: Dict[str, Any] = {}
         if cfg.scatter.enable:
-            # scatter plot data
+            pdf = _to_pandas_dataframe(tmp_df)
             if cfg.scatter.sample_size is not None:
-                sample_func = lambda x: x.sample(n=min(cfg.scatter.sample_size, x.shape[0]))
+                data["scat"] = pdf.sample(
+                    n=min(cfg.scatter.sample_size, len(pdf)),
+                    random_state=0,
+                ) if len(pdf) else pdf
             else:
-                sample_func = lambda x: x.sample(frac=cfg.scatter.sample_rate)
-            data["scat"] = tmp_df.map_partitions(sample_func, meta=tmp_df)
+                data["scat"] = pdf.sample(frac=cfg.scatter.sample_rate, random_state=0) if len(pdf) else pdf
         if cfg.hexbin.enable:
-            # hexbin plot data
-            data["hex"] = tmp_df
+            data["hex"] = _to_pandas_dataframe(tmp_df)
         if cfg.box.enable:
-            # box plot
             data["box"] = _calc_box_cont(tmp_df, cfg)
-
-        (data,) = dask.compute(data)
 
         return Intermediate(
             x=x,
@@ -299,7 +276,12 @@ def _nom_cont_comps(df: dd.DataFrame, cfg: Config) -> Dict[str, Any]:
         df_box, _, _ = _select_groups_by_count(
             pdf, x, cfg.box.ngroups, cfg.box.sort_descending
         )
-        data["box"] = df_box.groupby(x)[y].apply(_box_comps) if not df_box.empty else pd.Series(dtype=object)
+        if not df_box.empty:
+            box = df_box.groupby(x)[y].apply(_box_comps)
+            box.name = 0
+            data["box"] = box
+        else:
+            data["box"] = pd.Series(dtype=object, name=0)
 
         if (
             cfg.line.enable
@@ -307,11 +289,12 @@ def _nom_cont_comps(df: dd.DataFrame, cfg: Config) -> Dict[str, Any]:
             and cfg.box.ngroups == cfg.line.ngroups
         ):
             minv, maxv = _safe_hist_range(df_box[y])
-            data["hist"] = (
-                df_box.groupby(x)[y].apply(_hist, cfg.line.bins, minv, maxv)
-                if not df_box.empty
-                else pd.Series(dtype=object)
-            )
+            if not df_box.empty:
+                hist = df_box.groupby(x)[y].apply(_hist, cfg.line.bins, minv, maxv)
+                hist.name = 0
+                data["hist"] = hist
+            else:
+                data["hist"] = pd.Series(dtype=object, name=0)
 
     if cfg.line.enable and (
         cfg.box.sort_descending != cfg.line.sort_descending or cfg.box.ngroups != cfg.line.ngroups
@@ -320,11 +303,12 @@ def _nom_cont_comps(df: dd.DataFrame, cfg: Config) -> Dict[str, Any]:
             pdf, x, cfg.line.ngroups, cfg.line.sort_descending
         )
         minv, maxv = _safe_hist_range(df_hist[y])
-        data["hist"] = (
-            df_hist.groupby(x)[y].apply(_hist, cfg.line.bins, minv, maxv)
-            if not df_hist.empty
-            else pd.Series(dtype=object)
-        )
+        if not df_hist.empty:
+            hist = df_hist.groupby(x)[y].apply(_hist, cfg.line.bins, minv, maxv)
+            hist.name = 0
+            data["hist"] = hist
+        else:
+            data["hist"] = pd.Series(dtype=object, name=0)
 
     return data
 
@@ -350,7 +334,12 @@ def geo_cont_comps(df: dd.DataFrame, cfg: Config) -> Dict[str, Any]:
         df_box, _, _ = _select_groups_by_count(
             pdf, x, cfg.box.ngroups, cfg.box.sort_descending
         )
-        data["box"] = df_box.groupby(x)[y].apply(_box_comps) if not df_box.empty else pd.Series(dtype=object)
+        if not df_box.empty:
+            box = df_box.groupby(x)[y].apply(_box_comps)
+            box.name = 0
+            data["box"] = box
+        else:
+            data["box"] = pd.Series(dtype=object, name=0)
 
         if (
             cfg.line.enable
@@ -358,11 +347,12 @@ def geo_cont_comps(df: dd.DataFrame, cfg: Config) -> Dict[str, Any]:
             and cfg.box.ngroups == cfg.line.ngroups
         ):
             minv, maxv = _safe_hist_range(df_box[y])
-            data["hist"] = (
-                df_box.groupby(x)[y].apply(_hist, cfg.line.bins, minv, maxv)
-                if not df_box.empty
-                else pd.Series(dtype=object)
-            )
+            if not df_box.empty:
+                hist = df_box.groupby(x)[y].apply(_hist, cfg.line.bins, minv, maxv)
+                hist.name = 0
+                data["hist"] = hist
+            else:
+                data["hist"] = pd.Series(dtype=object, name=0)
 
     if cfg.line.enable and (
         cfg.box.sort_descending != cfg.line.sort_descending or cfg.box.ngroups != cfg.line.ngroups
@@ -371,11 +361,12 @@ def geo_cont_comps(df: dd.DataFrame, cfg: Config) -> Dict[str, Any]:
             pdf, x, cfg.line.ngroups, cfg.line.sort_descending
         )
         minv, maxv = _safe_hist_range(df_hist[y])
-        data["hist"] = (
-            df_hist.groupby(x)[y].apply(_hist, cfg.line.bins, minv, maxv)
-            if not df_hist.empty
-            else pd.Series(dtype=object)
-        )
+        if not df_hist.empty:
+            hist = df_hist.groupby(x)[y].apply(_hist, cfg.line.bins, minv, maxv)
+            hist.name = 0
+            data["hist"] = hist
+        else:
+            data["hist"] = pd.Series(dtype=object, name=0)
 
     data["value"] = pdf.groupby(x)[y].mean() if not pdf.empty else pd.Series(dtype=float)
 
@@ -400,24 +391,30 @@ def geop_cont_comps(df: dd.DataFrame) -> Dict[str, Any]:
     return data
 
 
-def _calc_box_cont(df: dd.DataFrame, cfg: Config) -> dd.Series:
+def _calc_box_cont(df: dd.DataFrame, cfg: Config) -> pd.Series:
     """
-    Box plot for a binned continuous variable
+    Box plot for a binned continuous variable.
     """
-    x, y = df.columns
-    # group the data into intervals
-    # https://stackoverflow.com/questions/42442043/how-to-use-pandas-cut-or-equivalent-in-dask-efficiently
-    df["grp"] = df[x].map_partitions(pd.cut, bins=cfg.box.bins, include_lowest=True)
-    # TODO is this calculating the box plot stats for each group in parallel?
-    # https://examples.dask.org/dataframes/02-groupby.html#Groupby-Apply
-    # https://github.com/dask/dask/issues/4239
-    # https://github.com/dask/dask/issues/5124
-    srs = df.groupby("grp")[y].apply(_box_comps, meta=object)
+    pdf = _to_pandas_dataframe(df)
+    x, y = pdf.columns
+    pdf[x] = pd.to_numeric(pdf[x], errors="coerce")
+    pdf[y] = pd.to_numeric(pdf[y], errors="coerce")
+    pdf = pdf.dropna(subset=[x, y])
 
+    if pdf.empty:
+        return pd.Series(dtype=object, name=0)
+
+    try:
+        pdf["grp"] = pd.cut(pdf[x], bins=cfg.box.bins, include_lowest=True)
+    except ValueError:
+        return pd.Series(dtype=object, name=0)
+
+    srs = pdf.groupby("grp", observed=False)[y].apply(_box_comps)
+    srs.name = 0
     return srs
 
 
-def _box_comps(srs: pd.Series) -> Dict[str, Union[float, np.array]]:
+def _box_comps(srs: pd.Series) -> pd.Series:
     """
     Box plot computations
     """
@@ -425,27 +422,29 @@ def _box_comps(srs: pd.Series) -> Dict[str, Union[float, np.array]]:
     srs = pd.to_numeric(srs, errors="coerce").dropna()
 
     if len(srs) == 0:
-        return {
-            "q1": np.nan,
-            "q2": np.nan,
-            "q3": np.nan,
-            "lw": np.nan,
-            "uw": np.nan,
-            "otlrs": np.array([]),
-        }
+        return pd.Series(
+            {
+                "q1": np.nan,
+                "q2": np.nan,
+                "q3": np.nan,
+                "lw": np.nan,
+                "uw": np.nan,
+                "otlrs": np.array([]),
+            }
+        )
 
-    # quartiles
     data.update(zip(("q1", "q2", "q3"), srs.quantile([0.25, 0.5, 0.75])))
     iqr = data["q3"] - data["q1"]
-    # inliers
     srs_iqr = srs[srs.between(data["q1"] - 1.5 * iqr, data["q3"] + 1.5 * iqr)]
     data["lw"], data["uw"] = srs_iqr.min(), srs_iqr.max()
-    # outliers
     otlrs = srs[~srs.between(data["q1"] - 1.5 * iqr, data["q3"] + 1.5 * iqr)]
-    # randomly sample at most 100 outliers
-    data["otlrs"] = otlrs.sample(min(100, otlrs.shape[0]), random_state=0).values if len(otlrs) else np.array([])
+    data["otlrs"] = (
+        otlrs.sample(min(100, otlrs.shape[0]), random_state=0).values
+        if len(otlrs)
+        else np.array([])
+    )
 
-    return data
+    return pd.Series(data)
 
 
 def _hist(srs: pd.Series, bins: int, minv: float, maxv: float) -> Any:
@@ -475,12 +474,11 @@ def _calc_box_dt(df: dd.DataFrame, unit: str) -> Tuple[pd.DataFrame, List[str], 
     if isinstance(df, dd.DataFrame):
         df = df.compute()
 
-    x, y = df.columns[0], df.columns[1]  # time column
+    x, y = df.columns[0], df.columns[1]
     unit = _get_timeunit(df[x].min(), df[x].max(), 10) if unit == "auto" else unit
     if unit not in DTMAP.keys():
         raise ValueError
-    grps = df.groupby(pd.Grouper(key=x, freq=DTMAP[unit][0]))  # time groups
-    # box plot for the values in each time group
+    grps = df.groupby(pd.Grouper(key=x, freq=DTMAP[unit][0]))
     df = pd.concat(
         [_calc_box_stats(g[1][y], g[0], True) for g in grps],
         axis=1,
@@ -491,12 +489,11 @@ def _calc_box_dt(df: dd.DataFrame, unit: str) -> Tuple[pd.DataFrame, List[str], 
             name="x",
         )
     ).T
-    # If grouping by week, make the label for the week the beginning Sunday
     df.index = df.index - pd.to_timedelta(6, unit="d") if unit == "week" else df.index
     df.index.name = "grp"
     df = df.reset_index()
     df["grp"] = df["grp"].dt.to_period("S").dt.strftime(DTMAP[unit][2])
-    df["x0"], df["x1"] = df["x"] - 0.8, df["x"] - 0.2  # width of whiskers for plotting
+    df["x0"], df["x1"] = df["x"] - 0.8, df["x"] - 0.2
     outx, outy = _calc_box_otlrs(df)
 
     return df, outx, outy, DTMAP[unit][3]
@@ -525,15 +522,13 @@ def _calc_stacked_dt(
     if isinstance(df, dd.DataFrame):
         df = df.compute()
 
-    x, y = df.columns[0], df.columns[1]  # time column
+    x, y = df.columns[0], df.columns[1]
     unit = _get_timeunit(df[x].min(), df[x].max(), 10) if unit == "auto" else unit
     if unit not in DTMAP.keys():
         raise ValueError
 
-    # get the largest groups
     df_grps, grp_cnt_stats, _ = _calc_groups(df, y, ngroups, largest)
-    grouper = (pd.Grouper(key=x, freq=DTMAP[unit][0]),)  # time grouper
-    # pivot table of counts with date groups as index and categorical values as column names
+    grouper = (pd.Grouper(key=x, freq=DTMAP[unit][0]),)
     dfr = pd.pivot_table(
         df_grps,
         index=grouper,
@@ -542,14 +537,13 @@ def _calc_stacked_dt(
         fill_value=0,
     ).rename_axis(None)
 
-    # if more than ngroups categorical values, aggregate the smallest groups into "Others"
     if grp_cnt_stats[f"{y}_ttl"] > grp_cnt_stats[f"{y}_shw"]:
         grp_cnts = df.groupby(pd.Grouper(key=x, freq=DTMAP[unit][0])).size()
         dfr["Others"] = grp_cnts - dfr.sum(axis=1)
 
-    dfr.index = (  # If grouping by week, make the label for the week the beginning Sunday
+    dfr.index = (
         dfr.index - pd.to_timedelta(6, unit="d") if unit == "week" else dfr.index
     )
-    dfr.index = dfr.index.to_period("S").strftime(DTMAP[unit][2])  # format labels
+    dfr.index = dfr.index.to_period("S").strftime(DTMAP[unit][2])
 
     return dfr, grp_cnt_stats, DTMAP[unit][3]

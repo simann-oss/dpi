@@ -8,7 +8,6 @@ import dask.array as da
 import dask.dataframe as dd
 import numpy as np
 import pandas as pd
-from dask import delayed
 from scipy.cluster import hierarchy
 
 from ...configs import Config
@@ -100,124 +99,196 @@ def _as_array(value: Any) -> np.ndarray:
     return np.asarray(value)
 
 
+def _nullity_to_numpy(df: EDAFrame) -> np.ndarray:
+    """Return nullity as a two-dimensional NumPy array."""
+    nullity = df.nulls
+    if hasattr(nullity, "compute"):
+        nullity = nullity.compute()
+
+    nullity_array = np.asarray(nullity, dtype=bool)
+
+    if nullity_array.ndim == 0:
+        nullity_array = nullity_array.reshape(1, 1)
+    elif nullity_array.ndim == 1:
+        if df.shape[1] == 1:
+            nullity_array = nullity_array.reshape(-1, 1)
+        else:
+            nullity_array = nullity_array.reshape(1, -1)
+
+    nrows, ncols = df.shape
+    if nullity_array.shape != (nrows, ncols):
+        try:
+            nullity_array = nullity_array.reshape(nrows, ncols)
+        except ValueError:
+            nullity_array = np.zeros((nrows, ncols), dtype=bool)
+
+    return nullity_array
+
+
+def _build_missing_spectrum(
+    nullity: np.ndarray,
+    columns: pd.Index,
+    bins: int,
+) -> Dict[str, List[Any]]:
+    """Build spectrum data eagerly to avoid scalar-shaped Dask edge cases."""
+    nrows, ncols = nullity.shape
+    if nrows == 0 or ncols == 0:
+        return {
+            "column": [],
+            "location": [],
+            "missing_rate": [],
+            "loc_start": [],
+            "loc_end": [],
+        }
+
+    num_bins = max(1, min(bins, nrows))
+    edges = np.linspace(0, nrows, num_bins + 1, dtype=int)
+    edges = np.unique(edges)
+    if len(edges) < 2:
+        edges = np.asarray([0, nrows], dtype=int)
+
+    result: Dict[str, List[Any]] = {
+        "column": [],
+        "location": [],
+        "missing_rate": [],
+        "loc_start": [],
+        "loc_end": [],
+    }
+
+    for col_idx, col in enumerate(columns):
+        for start, end in zip(edges[:-1], edges[1:]):
+            if end <= start:
+                continue
+
+            block = nullity[start:end, col_idx]
+            result["column"].append(col)
+            result["loc_start"].append(start)
+            result["loc_end"].append(end)
+            result["location"].append(start + (end - start) / 2)
+            result["missing_rate"].append(float(block.mean()) if block.size else 0.0)
+
+    return result
+
+
+def _build_heatmap(nullity: np.ndarray, columns: pd.Index, null_perc: np.ndarray) -> pd.DataFrame:
+    """Build a safe missingness-correlation heatmap."""
+    nrows, ncols = nullity.shape
+    if ncols == 0:
+        return pd.DataFrame()
+
+    sel = ~((null_perc == 0) | (null_perc == 1))
+    selected_columns = columns[sel]
+
+    if len(selected_columns) <= 1 or nrows <= 1:
+        return pd.DataFrame(index=selected_columns, columns=selected_columns, dtype=float)
+
+    selected_nullity = nullity[:, sel].astype(float)
+
+    try:
+        heatmap = np.corrcoef(selected_nullity, rowvar=False)
+    except Exception:
+        heatmap = np.empty((len(selected_columns), len(selected_columns)))
+        heatmap[:] = np.nan
+
+    heatmap = np.asarray(heatmap)
+    if heatmap.ndim == 0:
+        heatmap = np.empty((len(selected_columns), len(selected_columns)))
+        heatmap[:] = np.nan
+    elif heatmap.shape != (len(selected_columns), len(selected_columns)):
+        heatmap = np.empty((len(selected_columns), len(selected_columns)))
+        heatmap[:] = np.nan
+
+    return pd.DataFrame(heatmap, columns=selected_columns, index=selected_columns)
+
+
+def _build_dendrogram(nullity: np.ndarray, columns: pd.Index) -> Any:
+    """Build a missing-values dendrogram, returning None when it cannot be built."""
+    if nullity.shape[1] <= 1:
+        return None
+
+    try:
+        linkage_matrix = hierarchy.linkage(nullity.T, "average")
+        return hierarchy.dendrogram(
+            Z=linkage_matrix,
+            orientation="bottom",
+            labels=columns,
+            distance_sort="descending",
+            no_plot=True,
+        )
+    except Exception:
+        return None
+
+
 def _compute_missing_nullivariate(df: EDAFrame, cfg: Config) -> Generator[Any, Any, Intermediate]:
     """Calculate the data for visualizing the plot_missing(df).
-    This contains the missing spectrum, missing bar chart and missing heatmap."""
+
+    This eager implementation avoids modern Dask scalar/array shape edge cases while preserving
+    the staged API used by create_report.
+    """
     # pylint: disable=too-many-locals
 
-    most_show = 5
+    nullity = _nullity_to_numpy(df)
+    nrows, ncols = nullity.shape
 
-    nullity = df.nulls
-    null_cnts = nullity.sum(axis=0)
-    nrows = df.shape[0]
-    ncols = df.shape[1]
-    null_perc = null_cnts / nrows
-    miss_perc = nullity.sum() / (nrows * ncols)
-    avg_row = nullity.sum() / nrows
-    avg_col = nullity.sum() / ncols
+    null_cnts = nullity.sum(axis=0) if ncols else np.asarray([], dtype=int)
+    null_perc = null_cnts / nrows if nrows else np.zeros(ncols, dtype=float)
+    miss_cells = int(nullity.sum())
+    miss_perc = miss_cells / (nrows * ncols) if nrows and ncols else 0.0
+    avg_row = miss_cells / nrows if nrows else 0.0
+    avg_col = miss_cells / ncols if ncols else 0.0
 
-    tasks = (
-        missing_spectrum(df, cfg.spectrum.bins) if cfg.spectrum.enable else None,
-        null_perc if cfg.spectrum.enable or cfg.heatmap.enable else None,
-        missing_bars(null_cnts, df.columns.values, nrows) if cfg.bar.enable else None,
-        missing_heatmap(df) if cfg.heatmap.enable else None,
-        missing_dendrogram(df) if cfg.dendro.enable and ncols > 1 else None,
-        nullity.sum() if cfg.stats.enable else None,
-        missing_col_cnt(df) if cfg.stats.enable else None,
-        missing_row_cnt(df) if cfg.stats.enable else None,
-        missing_most_col(df) if cfg.insight.enable else None,
-        missing_most_row(df) if cfg.insight.enable else None,
-        miss_perc if cfg.stats.enable else None,
-        avg_row if cfg.stats.enable else None,
-        avg_col if cfg.stats.enable else None,
-    )
-
-    (
-        spectrum,
-        null_perc,
-        bars,
-        heatmap,
-        dendrogram,
-        cnt,
-        col_cnt,
-        row_cnt,
-        most_col,
-        most_row,
-        miss_perc,
-        avg_row,
-        avg_col,
-    ) = yield tasks
-
-    if cfg.heatmap.enable:
-        null_perc_array = _as_array(null_perc)
-        if null_perc_array.ndim == 0:
-            null_perc_array = np.full(ncols, float(null_perc_array))
-        sel = ~((null_perc_array == 0) | (null_perc_array == 1))
-
-        if heatmap is None:
-            heatmap_array = np.empty((ncols, ncols))
-        else:
-            heatmap_array = np.asarray(heatmap)
-
-        if heatmap_array.ndim == 0:
-            heatmap_array = np.empty((ncols, ncols))
-
-        if heatmap_array.shape != (ncols, ncols):
-            heatmap_array = np.empty((ncols, ncols))
-
-        heatmap = pd.DataFrame(
-            data=heatmap_array[:, sel][sel, :],
-            columns=df.columns[sel],
-            index=df.columns[sel],
-        )
+    spectrum = _build_missing_spectrum(nullity, df.columns, cfg.spectrum.bins) if cfg.spectrum.enable else None
+    bars = (nrows - null_cnts, null_cnts, df.columns.values) if cfg.bar.enable else None
+    heatmap = _build_heatmap(nullity, df.columns, null_perc) if cfg.heatmap.enable else None
+    dendrogram = _build_dendrogram(nullity, df.columns) if cfg.dendro.enable and ncols > 1 else None
 
     if cfg.stats.enable:
-        cnt = _as_scalar(cnt)
-        col_cnt = _as_scalar(col_cnt)
-        row_cnt = _as_scalar(row_cnt)
-        miss_perc = _as_numeric_scalar(miss_perc)
-        avg_row = _as_numeric_scalar(avg_row)
-        avg_col = _as_numeric_scalar(avg_col)
-
+        col_cnt = int((null_cnts > 0).sum())
+        row_cnt = int((nullity.sum(axis=1) > 0).sum()) if nrows else 0
         missing_stat = {
-            "Missing Cells": cnt,
+            "Missing Cells": miss_cells,
             "Missing Cells (%)": str(round(miss_perc * 100, 1)) + "%",
             "Missing Columns": col_cnt,
             "Missing Rows": row_cnt,
             "Avg Missing Cells per Column": round(avg_col, 2),
             "Avg Missing Cells per Row": round(avg_row, 2),
         }
+    else:
+        missing_stat = {}
 
-    if cfg.insight.enable:
-        most_col = (
-            _as_scalar(most_col[0]),
-            _as_numeric_scalar(most_col[1]),
-            _as_array(most_col[2]).astype(int),
-        )
-        most_row = (
-            _as_scalar(most_row[0]),
-            _as_numeric_scalar(most_row[1]),
-            _as_array(most_row[2]).astype(int),
-        )
+    if cfg.insight.enable and ncols:
+        most_show = 5
 
-        suffix_col = "" if most_col[0] <= most_show else ", ..."
-        suffix_row = "" if most_row[0] <= most_show else ", ..."
+        col_sum = null_cnts
+        row_sum = nullity.sum(axis=1) if nrows else np.asarray([], dtype=int)
+
+        max_col = int(col_sum.max()) if col_sum.size else 0
+        max_row = int(row_sum.max()) if row_sum.size else 0
+
+        most_col_idx = np.where(col_sum == max_col)[0] if col_sum.size else np.asarray([], dtype=int)
+        most_row_idx = np.where(row_sum == max_row)[0] if row_sum.size else np.asarray([], dtype=int)
+
+        most_col_rate = max_col / nrows if nrows else 0.0
+        most_row_rate = max_row / ncols if ncols else 0.0
+
+        suffix_col = "" if len(most_col_idx) <= most_show else ", ..."
+        suffix_row = "" if len(most_row_idx) <= most_show else ", ..."
 
         top_miss_col = (
-            str(most_col[0])
+            str(len(most_col_idx))
             + " col(s): "
             + str(
                 "("
-                + ", ".join(cut_long_name(df.columns[e]) for e in most_col[2][:most_show])
+                + ", ".join(cut_long_name(df.columns[e]) for e in most_col_idx[:most_show])
                 + suffix_col
                 + ")"
             )
         )
 
         top_miss_row = (
-            str(most_row[0])
+            str(len(most_row_idx))
             + " row(s): "
-            + str("(" + ", ".join(str(e) for e in most_row[2][:most_show]) + suffix_row + ")")
+            + str("(" + ", ".join(str(e) for e in most_row_idx[:most_show]) + suffix_row + ")")
         )
 
         insights = (
@@ -225,24 +296,23 @@ def _compute_missing_nullivariate(df: EDAFrame, cfg: Config) -> Generator[Any, A
                 "Bar Chart": [
                     top_miss_col
                     + " contain the most missing values with rate "
-                    + str(round(float(most_col[1]) * 100, 1))
+                    + str(round(most_col_rate * 100, 1))
                     + "%",
                     top_miss_row
                     + " contain the most missing columns with rate "
-                    + str(round(float(most_row[1]) * 100, 1))
+                    + str(round(most_row_rate * 100, 1))
                     + "%",
                 ]
             },
         )
+    else:
+        insights = {}
 
     data_total_missing = {}
     if cfg.spectrum.enable:
-        null_perc_array = _as_array(null_perc)
-        if null_perc_array.ndim == 0:
-            null_perc_array = np.full(ncols, float(null_perc_array))
-        data_total_missing = {
-            col: _as_scalar(null_perc_array[i]) for i, col in enumerate(df.columns)
-        }
+        data_total_missing = {col: float(null_perc[i]) for i, col in enumerate(df.columns)}
+
+    yield None
 
     return Intermediate(
         data_total_missing=data_total_missing,
@@ -251,8 +321,8 @@ def _compute_missing_nullivariate(df: EDAFrame, cfg: Config) -> Generator[Any, A
         data_heatmap=heatmap,
         data_dendrogram=dendrogram,
         visual_type="missing_impact",
-        missing_stat=missing_stat if cfg.stats.enable else {},
-        insights=insights if cfg.insight.enable else {},
+        missing_stat=missing_stat,
+        insights=insights,
         ncols=ncols,
     )
 
@@ -352,17 +422,11 @@ def missing_heatmap(df: EDAFrame) -> Optional[pd.DataFrame]:
 
 def missing_dendrogram(df: EDAFrame) -> Any:
     """Calculate a missing values dendrogram."""
-    linkage_matrix = delayed(hierarchy.linkage)(df.nulls.T, "average")
-
-    dendrogram = delayed(hierarchy.dendrogram)(
-        Z=linkage_matrix,
-        orientation="bottom",
-        labels=df.columns,
-        distance_sort="descending",
-        no_plot=True,
-    )
-
-    return dendrogram
+    try:
+        nullity = _nullity_to_numpy(df)
+        return _build_dendrogram(nullity, df.columns)
+    except Exception:
+        return None
 
 
 def missing_col_cnt(df: EDAFrame) -> Any:

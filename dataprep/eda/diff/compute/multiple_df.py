@@ -188,7 +188,6 @@ def compare_multiple_df(
     baseline = cfg.diff.baseline
 
     cols_by_df = [list(pdf.columns) for pdf in pdf_list]
-    labeled_cols = dict(zip(labels, cols_by_df))
     uniq_cols = list(OrderedDict.fromkeys(sum(cols_by_df, [])))
 
     stats = calc_stats_from_pandas(pdf_list, cfg)
@@ -196,7 +195,10 @@ def compare_multiple_df(
 
     for col in uniq_cols:
         available_pairs = [(idx, pdf[col]) for idx, pdf in enumerate(pdf_list) if col in pdf.columns]
-        if not available_pairs:
+
+        # The comparison grid renderer expects at least two sources for each variable.
+        # Columns that exist in only one input dataframe are intentionally skipped here.
+        if len(available_pairs) < 2:
             continue
 
         available = [srs for _, srs in available_pairs]
