@@ -2491,7 +2491,7 @@ def render(itmdt: Intermediate, cfg: Config) -> Union[LayoutDOM, Dict[str, Any]]
     elif itmdt.visual_type == "dt_and_num_cols":
         visual_elem = render_dt_num(itmdt, cfg)
     elif itmdt.visual_type == "dt_and_cat_cols":
-        visual_elem = render_dt_cat(itmd, cfg)
+        visual_elem = render_dt_cat(itmdt, cfg)
     elif itmdt.visual_type == "dt_cat_num_cols":
         visual_elem = render_dt_num_cat(itmdt, cfg)
 
