@@ -3,7 +3,10 @@
 from typing import Any
 import webbrowser
 from tempfile import NamedTemporaryFile
-from IPython.core.display import display, HTML
+try:
+    from IPython.display import display, HTML
+except ImportError:
+    from IPython.core.display import display, HTML
 import pandas as pd
 
 

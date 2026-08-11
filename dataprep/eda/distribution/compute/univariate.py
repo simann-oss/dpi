@@ -136,7 +136,8 @@ def nom_comps(srs: dd.Series, cfg: Config) -> Dict[str, Any]:
         if cfg.insight.enable:
             data["chisq"] = scipy_chisquare(grps.values) if len(grps) else (np.nan, np.nan)
 
-    df = grps.reset_index()
+    # Rename counts so reset_index() doesn't collide with the index name
+    df = grps.rename("cnt").reset_index()
     if cfg.stats.enable or cfg.value_table.enable:
         data.update(_calc_nom_stats(psrs, df, data["nrows"], data["nuniq"]))
     elif cfg.wordfreq.enable and cfg.insight.enable:
